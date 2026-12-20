@@ -140,7 +140,17 @@ std::string enginePath() { return std::string(kSearchDir) + "/engine.bin"; }
 std::string ptrInfoPath() { return std::string(kSearchDir) + "/ptr.info"; }
 
 // 指標結果屬於哪個遊戲版本、什麼型別
-struct PtrInfo { char tid[17]; char bid[17]; uint8_t type; uint8_t pad[5]; uint32_t scale; uint32_t pad2; };
+// pid：是哪一次開遊戲搜到的（重開遊戲後再篩一次還留下來的路徑＝已驗證）
+struct PtrInfo { char tid[17]; char bid[17]; uint8_t type; uint8_t pad[5]; uint32_t scale; uint32_t pad2; u64 pid; };
+void writePtrInfo(const Encoding &enc) {
+    PtrInfo pi{};
+    std::snprintf(pi.tid, sizeof(pi.tid), "%s", session().tid().c_str());
+    std::snprintf(pi.bid, sizeof(pi.bid), "%s", session().bid().c_str());
+    pi.type = (uint8_t)enc.type;
+    pi.scale = enc.scale;
+    pi.pid = session().processId();
+    if (FILE *f = std::fopen(ptrInfoPath().c_str(), "wb")) { std::fwrite(&pi, sizeof(pi), 1, f); std::fclose(f); }
+}
 bool readPtrInfo(PtrInfo &pi) {
     FILE *f = std::fopen(ptrInfoPath().c_str(), "rb");
     if (!f) return false;
@@ -294,6 +304,27 @@ size_t SearchTask::pointerCount() const {
     return n > 0 ? (size_t)n / sizeof(PtrChain) : 0;
 }
 
+bool SearchTask::pointerFromEarlierRun() const {
+    PtrInfo pi;
+    return readPtrInfo(pi) && pi.pid != session().processId() && pointerCount() > 0;
+}
+
+bool SearchTask::bestPointer(PtrChain &out) const {
+    // 層數越少越穩定；同層數時偏移總和越小越好（通常是結構的開頭附近）
+    static PtrChain buf[256];
+    const size_t n = PointerSearch::read(pointerPath(), buf, 256, 0);
+    if (n == 0) return false;
+    size_t best = 0;
+    auto score = [](const PtrChain &c) {
+        u64 sum = 0;
+        for (int k = 0; k < c.depth; ++k) sum += c.offs[k];
+        return ((u64)c.depth << 40) + sum;
+    };
+    for (size_t i = 1; i < n; ++i) if (score(buf[i]) < score(buf[best])) best = i;
+    out = buf[best];
+    return true;
+}
+
 Encoding SearchTask::pointerEncoding() const {
     PtrInfo pi;
     if (!readPtrInfo(pi) || pi.type > (uint8_t)ValueType::F64) return {ValueType::U32, 1};
@@ -352,21 +383,16 @@ void SearchTask::runPointerSearch() {
     size_t n = 0;
     last_ = PointerSearch::search(reader, ptrTarget_, Region{e.mainBase, e.mainSize}, PtrConfig{}, progress_,
                                   pointerPath(), n);
-    if (last_ == SearchResult::Ok) {
-        PtrInfo pi{};
-        std::snprintf(pi.tid, sizeof(pi.tid), "%s", session().tid().c_str());
-        std::snprintf(pi.bid, sizeof(pi.bid), "%s", session().bid().c_str());
-        pi.type = (uint8_t)ptrEnc_.type;
-        pi.scale = ptrEnc_.scale;
-        if (FILE *f = std::fopen(ptrInfoPath().c_str(), "wb")) { std::fwrite(&pi, sizeof(pi), 1, f); std::fclose(f); }
-    }
+    if (last_ == SearchResult::Ok) writePtrInfo(ptrEnc_);
     std::snprintf(summary_, sizeof(summary_), "找到 %zu 條指標路徑", n);
 }
 
 void SearchTask::runPointerFilter() {
     DmntReader reader(SearchScope::WithMain);
     size_t n = 0;
+    const Encoding enc = pointerEncoding();
     last_ = PointerSearch::filter(reader, session().extents().mainBase, ptrTarget_, pointerPath(), pointerPath(), n, progress_);
+    if (last_ == SearchResult::Ok) writePtrInfo(enc);   // 篩完就算是這一次的結果
     std::snprintf(summary_, sizeof(summary_), "剩 %zu 條", n);
 }
 

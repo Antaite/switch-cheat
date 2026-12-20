@@ -49,6 +49,8 @@ public:
     bool startPointerFilter(u64 newTarget, std::string *why = nullptr);
     size_t pointerCount() const;          // 目前存著的指標路徑數（0 = 沒有或不是這個遊戲）
     Encoding pointerEncoding() const;     // 指標路徑對應的數值存法
+    bool pointerFromEarlierRun() const;   // 存著的指標路徑是之前那次開遊戲搜到的（可以拿來驗證）
+    bool bestPointer(PtrChain &out) const;
     std::string pointerPath() const;
 
     // ── 跨版本移植：拿 db/{TID}/other/ 裡其他版本的碼 ──

@@ -299,6 +299,32 @@ Result CheatSession::loadFromFile(const std::string &path, std::string &outMessa
     return 0;
 }
 
+Result CheatSession::replaceOwnCheat(const Cheat &c, bool enabled, const std::string &namePrefix,
+                                     const std::string &mark, std::string &outMessage) {
+    auto matches = [&](const std::string &n) {
+        return n.compare(0, namePrefix.size(), namePrefix) == 0 && n.find(mark) != std::string::npos;
+    };
+    // 1. dmnt 裡正在用的舊碼
+    int removed = 0;
+    for (const auto &lc : cheats_)
+        if (!lc.isMaster && matches(lc.name) && R_SUCCEEDED(dmntchtRemoveCheat(lc.id))) ++removed;
+    // 2. 大氣層金手指檔裡的舊碼
+    const std::string path = "sdmc:/atmosphere/contents/" + tid_ + "/cheats/" + bid_ + ".txt";
+    if (fileExists(path)) {
+        CheatFile f = parseCheatFile(path);
+        const size_t before = f.cheats.size();
+        f.cheats.erase(std::remove_if(f.cheats.begin(), f.cheats.end(),
+                       [&](const Cheat &x) { return !x.isMaster && matches(x.name); }), f.cheats.end());
+        if (f.cheats.size() != before) {
+            const std::string text = toCheatText(f, false);
+            if (FILE *out = std::fopen(path.c_str(), "w")) { std::fwrite(text.data(), 1, text.size(), out); std::fclose(out); }
+        }
+    }
+    const Result rc = addOwnCheat(c, enabled, outMessage);
+    if (R_SUCCEEDED(rc) && removed) outMessage += "，已換掉舊的未驗證版本";
+    return rc;
+}
+
 Result CheatSession::addOwnCheat(const Cheat &c, bool enabled, std::string &outMessage) {
     if (!open_ || !hasGame_) { outMessage = "沒有執行中的遊戲"; return MAKERESULT(Module_Libnx, LibnxError_NotFound); }
     if (!toDefinition(c, g_def)) { outMessage = "碼太長"; return MAKERESULT(Module_Libnx, LibnxError_BadInput); }

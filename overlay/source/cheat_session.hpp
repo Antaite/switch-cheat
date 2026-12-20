@@ -75,6 +75,9 @@ public:
 
     // 進階搜尋做出來的碼：加進 dmnt 並存檔
     Result addOwnCheat(const Cheat &c, bool enabled, std::string &outMessage);
+    // 同上，但先移除名稱以 namePrefix 開頭、而且含有 mark 的舊碼（例如換掉「未驗證」的舊版本）
+    Result replaceOwnCheat(const Cheat &c, bool enabled, const std::string &namePrefix, const std::string &mark,
+                           std::string &outMessage);
 
     Translator &translator() { return dict_; }
 

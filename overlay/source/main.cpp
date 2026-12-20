@@ -460,6 +460,33 @@ static void restoreCombo() {
     }
 }
 
+// 產生金手指時選「這是什麼數值」，用在碼的名稱：[追蹤] 金錢 鎖定 999999
+class GuiLabelPick : public tsl::Gui {
+public:
+    explicit GuiLabelPick(std::function<void(const std::string &)> done) : done_(std::move(done)) {}
+    tsl::elm::Element *createUI() override {
+        auto frame = new tsl::elm::OverlayFrame("這是什麼數值？", "用在金手指的名稱");
+        auto list = new tsl::elm::List();
+        for (const char *label : {"金錢", "血量", "道具", "經驗值", "其他"}) {
+            auto *it = new tsl::elm::ListItem(label);
+            const std::string l = label;
+            auto cb = done_;
+            onA(it, [cb, l]() {
+                // 返回後這一頁（連同這個按鈕）就被刪掉了，所以先把要用的東西複製出來
+                auto callback = cb;
+                const std::string label = l;
+                tsl::goBack();
+                callback(label);
+            });
+            list->addItem(it);
+        }
+        frame->setContent(list);
+        return frame;
+    }
+private:
+    std::function<void(const std::string &)> done_;
+};
+
 class GuiTrack;
 
 class TrackView : public tsl::elm::Element {
@@ -494,6 +521,7 @@ public:
     void update() override {
         ++tick_;
         if (g_wantFull) { g_wantFull = false; full_ = true; }
+        if (gen_ != Gen::Idle && !searchTask().running()) onGenJobDone();
         if (tick_ % 6 == 0) stats_ = searchTask().trackStats();
         if (!searchTask().tracking() && !finished_ && searchTask().lastJob() == JobKind::Track) {
             finished_ = true;
@@ -522,6 +550,10 @@ public:
             return true;
         }
         // 完整畫面
+        if (down & HidNpadButton_Y) {                            // 產生大氣層金手指
+            if (finished_ && gen_ == Gen::Idle && !searchTask().running() && searchTask().engine().count() > 0) startGenerate();
+            return true;
+        }
         if (down & HidNpadButton_A) {
             if (searchTask().tracking()) enterMini();          // 回到小浮層繼續追蹤
             else openResults();
@@ -541,6 +573,9 @@ public:
     }
 
     // 給畫面用
+    bool generating() const { return gen_ != Gen::Idle; }
+    const std::string &genMsg() const { return genMsg_; }
+    ui::Tone genTone() const { return genTone_; }
     bool full() const { return full_; }
     bool finished() const { return finished_; }
     const TrackStats &stats() const { return stats_; }
@@ -565,11 +600,110 @@ private:
         full_ = true;
     }
 
+    // ── 產生金手指：選項目 → 輸入數值 → 依位址所在決定碼的種類 ──
+    enum class Gen : u8 { Idle, Filter, Search };
+
+    void startGenerate() {
+        tsl::changeTo<GuiLabelPick>([this](const std::string &label) {
+            const Candidate c = firstCandidate();
+            const Encoding e = searchTask().engine().encoding(candEnc(c));
+            tsl::changeTo<GuiValueEdit>("鎖定成多少？", formatEncoded(e, c.value), isFloatType(e.type) || e.scale > 1,
+                [this, label](const std::string &text) { generate(label, text); });
+        });
+    }
+
+    static Candidate firstCandidate() {
+        Candidate c{0, 0};
+        searchTask().engine().peek(&c, 1, 0);
+        return c;
+    }
+
+    void setGen(const std::string &m, ui::Tone t) { genMsg_ = m; genTone_ = t; }
+
+    void generate(const std::string &label, const std::string &text) {
+        double d;
+        if (!parseDouble(text, d)) { setGen("數值格式不對", ui::Tone::Error); return; }
+        const Candidate c = firstCandidate();
+        pendAddr_ = candAddr(c);
+        pendEnc_ = searchTask().engine().encoding(candEnc(c));
+        pendRaw_ = encodeDisplay(pendEnc_, d);
+        pendLabel_ = label;
+        pendBase_ = "[追蹤] " + label + " 鎖定 " + formatEncoded(pendEnc_, pendRaw_);
+
+        u8 region = 1;
+        u64 off = 0;
+        std::string where;
+        const bool known = searchTask().locate(pendAddr_, region, off, where);
+        if (known && region == 0) {
+            // 位址在主程式裡：位置固定，直接產生固定位址碼，重開遊戲也有效
+            add(makeStaticWriteCheat(pendBase_, 0, off, pendEnc_.type, pendRaw_), "", "");
+            return;
+        }
+        std::string why;
+        if (searchTask().pointerFromEarlierRun()) {
+            // 之前那次開遊戲搜過指標：先用這次的位址篩，留下來的就是驗證過的路徑
+            if (searchTask().startPointerFilter(pendAddr_, &why)) { gen_ = Gen::Filter; setGen("驗證之前的指標路徑中…", ui::Tone::Warn); return; }
+        }
+        startSearch();
+    }
+
+    void startSearch() {
+        std::string why;
+        if (searchTask().startPointerSearch(pendAddr_, pendEnc_, &why)) {
+            gen_ = Gen::Search;
+            setGen("找從主程式出發的指標路徑中（約 1～3 分鐘）…", ui::Tone::Warn);
+        } else {
+            gen_ = Gen::Idle;
+            fallbackThisRun("無法開始指標搜尋：" + why);
+        }
+    }
+
+    void onGenJobDone() {
+        searchTask().takeFinished();
+        const bool ok = searchTask().lastResult() == SearchResult::Ok && searchTask().pointerCount() > 0;
+        PtrChain chain;
+        if (gen_ == Gen::Filter) {
+            gen_ = Gen::Idle;
+            if (ok && searchTask().bestPointer(chain)) {
+                add(PointerSearch::makeCheat(pendBase_ + "（已驗證）", chain, pendEnc_.type, pendRaw_),
+                    "[追蹤] " + pendLabel_ + " 鎖定", "未驗證");
+                return;
+            }
+            startSearch();   // 舊路徑都不對了：重新找
+            return;
+        }
+        gen_ = Gen::Idle;
+        if (ok && searchTask().bestPointer(chain)) {
+            add(PointerSearch::makeCheat(pendBase_ + "（未驗證）", chain, pendEnc_.type, pendRaw_), "", "");
+            genMsg_ += "。下次重開遊戲再追蹤一次並按 Y，會自動驗證";
+            return;
+        }
+        fallbackThisRun("找不到指標路徑");
+    }
+
+    // 找不到指標：產生只在這次開遊戲有效的碼
+    void fallbackThisRun(const std::string &reason) {
+        u8 region = 1;
+        u64 off = 0;
+        std::string where;
+        if (!searchTask().locate(pendAddr_, region, off, where)) { setGen(reason + "，這個位址也無法產生金手指", ui::Tone::Error); return; }
+        add(makeStaticWriteCheat(pendBase_ + "（本次有效）", region, off, pendEnc_.type, pendRaw_), "", "");
+        genMsg_ = reason + "：" + genMsg_ + "（重開遊戲後要重找）";
+    }
+
+    void add(const Cheat &c, const std::string &replacePrefix, const std::string &mark) {
+        std::string m;
+        const Result rc = replacePrefix.empty() ? session().addOwnCheat(c, false, m)
+                                                : session().replaceOwnCheat(c, false, replacePrefix, mark, m);
+        setGen(R_SUCCEEDED(rc) ? "已產生「" + c.name + "」，" + m : m, R_SUCCEEDED(rc) ? ui::Tone::Ok : ui::Tone::Error);
+    }
+
     void stopAndWait() {
-        if (searchTask().tracking()) {
+        if (searchTask().running()) {
             searchTask().cancel();
             searchTask().join();   // 背景一輪最多約 50 毫秒就會停
         }
+        gen_ = Gen::Idle;
         searchTask().takeFinished();
         if (searchTask().engine().count() > 0) searchTask().persist(g_ui);
     }
@@ -601,6 +735,11 @@ private:
     }
 
     bool full_ = false, finished_ = false, moved_ = false;
+    Gen gen_ = Gen::Idle;
+    std::string genMsg_, pendLabel_, pendBase_;
+    ui::Tone genTone_ = ui::Tone::Ok;
+    u64 pendAddr_ = 0, pendRaw_ = 0;
+    Encoding pendEnc_{ValueType::U32, 1};
     TrackStats stats_;
     s32 x_ = 12, y_ = 12;   // 預設左上角
     u32 tick_ = 0;
@@ -671,14 +810,26 @@ void TrackView::draw(tsl::gfx::Renderer *r) {
         y += 34;
     }
     y += 20;
+    if (gui_->generating() || !gui_->genMsg().empty()) {
+        const std::string msg = gui_->generating() && searchTask().running() ? gui_->genMsg() + "\n" + jobProgress() : gui_->genMsg();
+        const ui::Tone t = gui_->generating() ? ui::Tone::Warn : gui_->genTone();
+        const tsl::Color c = t == ui::Tone::Ok ? ui::kOkText : t == ui::Tone::Warn ? ui::kWarnText : ui::kErrText;
+        for (const auto &line : ui::wrapText(r, msg, tsl::cfg::FramebufferWidth - 40, 17)) {
+            r->drawString(line.c_str(), false, 20, y, 17, ui::a(c));
+            y += 26;
+        }
+        y += 10;
+    }
     const char *help = gui_->finished()
-        ? "追蹤結束。按 A 查看結果（可以按 Y 試改確認，或鎖定、做指標搜尋）。"
+        ? "追蹤結束。按 Y 產生大氣層金手指（先選項目、再輸入數值，加入後保持關閉，到首頁開啟）；按 A 查看全部結果。"
         : "繼續在遊戲裡讓數值變動，追蹤會自動縮小範圍。剩 1 筆時浮層會變綠色閃爍。";
     for (const auto &line : ui::wrapText(r, help, tsl::cfg::FramebufferWidth - 40, 17)) {
         r->drawString(line.c_str(), false, 20, y, 17, ui::a(ui::kSub));
         y += 26;
     }
-    const char *keys = gui_->finished() ? "A 查看結果　B 返回" : "A 回到小浮層　X 停止並看結果　B 停止並返回";
+    const char *keys = gui_->generating() ? "產生中…　B 取消並返回"
+                     : gui_->finished() ? "Y 產生金手指　A 查看結果　B 返回"
+                                        : "A 回到小浮層　X 停止並看結果　B 停止並返回";
     r->drawRect(15, tsl::cfg::FramebufferHeight - 73, tsl::cfg::FramebufferWidth - 30, 1, ui::a(ui::kLine));
     r->drawString(keys, false, 30, tsl::cfg::FramebufferHeight - 30, 18, ui::a(ui::kText));
 }
