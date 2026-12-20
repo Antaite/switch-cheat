@@ -40,6 +40,7 @@ const char *modeName(SearchMode m) {
         case SearchMode::Smart:   return "智慧（自動試各種存法）";
         case SearchMode::Group:   return "群組（多個數值）";
         case SearchMode::Unknown: return "未知數值（血條等）";
+        case SearchMode::Track:   return "自動追蹤（邊玩邊找）";
     }
     return "?";
 }
@@ -243,7 +244,7 @@ void SearchEngine::reset() {
 SearchResult SearchEngine::firstScan(MemoryReader &mem, const ScanSpec &spec, SearchProgress &p) {
     if (spec.mode != SearchMode::Unknown && condNeedsPrevious(spec.cond)) return SearchResult::NotStarted;
     if (spec.mode == SearchMode::Group && (spec.cond != Cond::Equal || spec.extraCount < 1)) return SearchResult::BadSpec;
-    if (spec.mode == SearchMode::Smart && spec.cond != Cond::Equal) return SearchResult::BadSpec;
+    if ((spec.mode == SearchMode::Smart || spec.mode == SearchMode::Track) && spec.cond != Cond::Equal) return SearchResult::BadSpec;
 
     nRegions_ = mem.regions(regions_, kMaxRegions);
     if (nRegions_ == 0) return SearchResult::NoRegions;
@@ -256,7 +257,7 @@ SearchResult SearchEngine::firstScan(MemoryReader &mem, const ScanSpec &spec, Se
 
     mode_ = spec.mode;
     encCount_ = 0;
-    if (spec.mode == SearchMode::Smart) {
+    if (spec.mode == SearchMode::Smart || spec.mode == SearchMode::Track) {
         // 同時試的存法，依常見程度排序（同一個位址只記第一個對上的）
         const double v = spec.value;
         enc_[encCount_++] = {ValueType::U32, 1};
@@ -574,6 +575,17 @@ SearchResult SearchEngine::snapshotNext(MemoryReader &mem, Cond cond, SearchProg
 
 // ───────────────────────── 顯示、群組、存檔 ─────────────────────────
 
+bool SearchEngine::adoptCandidates(const std::string &path, uint64_t count) {
+    if (!started_ || snapshot_) return false;
+    const int outSlot = 1 - slot_;
+    std::remove(pathFor(outSlot).c_str());
+    if (std::rename(path.c_str(), pathFor(outSlot).c_str()) != 0) return false;
+    std::remove(pathFor(slot_).c_str());
+    slot_ = outSlot;
+    count_ = count;
+    return true;
+}
+
 size_t SearchEngine::peek(Candidate *out, size_t max, uint64_t offset) {
     if (!started_ || snapshot_ || offset >= count_) return 0;
     FILE *f = std::fopen(pathFor(slot_).c_str(), "rb");
@@ -661,7 +673,7 @@ bool SearchEngine::loadState(const std::string &path) {
     const bool ok = std::fread(&st, sizeof(st), 1, f) == 1;
     std::fclose(f);
     if (!ok || st.magic != kMagic || st.version != kVersion || st.slot > 1 || st.encCount == 0 ||
-        st.encCount > kMaxEnc || st.mode > (uint8_t)SearchMode::Unknown)
+        st.encCount > kMaxEnc || st.mode > (uint8_t)SearchMode::Track)
         return false;
 
     if (st.snapshot) {

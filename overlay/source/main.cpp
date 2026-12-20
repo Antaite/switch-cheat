@@ -394,7 +394,8 @@ private:
         const Encoding e = encOf(i);
         std::string v = trying_[i] ? "試改中 " : "";
         v += formatEncoded(e, cur_[i]);
-        if (searchTask().engine().mode() == SearchMode::Smart) v += "・" + encodingName(e);
+        const SearchMode m = searchTask().engine().mode();
+        if (m == SearchMode::Smart || m == SearchMode::Track) v += "・" + encodingName(e);
         return v;
     }
 
@@ -442,8 +443,247 @@ private:
     bool tooMany_ = false;
 };
 
+// ═══════════════ 自動追蹤：小浮層／完整畫面 ═══════════════
+// 小浮層：按鍵交還給遊戲（requestForeground(false)），只在角落畫一小塊；
+//         暫時接手 Tesla 組合鍵，按一次就切到完整畫面（不用按兩次）。
+// 按住 − 再按十字鍵移動浮層，位置存到 switch/CheatTW/hud.txt。
+static SearchSettings g_ui;          // 數值存成 char[32]，可以直接存檔
+static u64 g_realCombo = 0;          // 小浮層期間暫存的 Tesla 組合鍵
+static bool g_miniActive = false;
+static bool g_wantFull = false;      // overlay 被隱藏過（例如按了 HOME）：下次顯示時直接開完整畫面
+constexpr u64 kNeverCombo = 1ull << 63;   // 不可能按出來的組合：讓 Tesla 暫時不處理組合鍵
+
+static void restoreCombo() {
+    if (g_miniActive) {
+        tsl::cfg::launchCombo = g_realCombo;
+        g_miniActive = false;
+    }
+}
+
+class GuiTrack;
+
+class TrackView : public tsl::elm::Element {
+public:
+    explicit TrackView(GuiTrack *g) : gui_(g) {}
+    void draw(tsl::gfx::Renderer *r) override;
+    void layout(u16, u16, u16, u16) override {}
+    tsl::elm::Element *requestFocus(tsl::elm::Element *, tsl::FocusDirection) override { return this; }
+    void drawHighlight(tsl::gfx::Renderer *) override {}
+
+private:
+    GuiTrack *gui_;
+};
+
+class GuiTrack : public tsl::Gui {
+public:
+    static constexpr s32 kHudW = 300, kHudH = 112;
+
+    GuiTrack() { loadPos(); }
+    ~GuiTrack() override {
+        if (g_miniActive) {
+            restoreCombo();
+            tsl::hlp::requestForeground(true);
+        }
+    }
+
+    tsl::elm::Element *createUI() override {
+        enterMini();
+        return new TrackView(this);
+    }
+
+    void update() override {
+        ++tick_;
+        if (g_wantFull) { g_wantFull = false; full_ = true; }
+        if (tick_ % 6 == 0) stats_ = searchTask().trackStats();
+        if (!searchTask().tracking() && !finished_ && searchTask().lastJob() == JobKind::Track) {
+            finished_ = true;
+            searchTask().takeFinished();
+            stats_ = searchTask().trackStats();
+            if (searchTask().engine().count() > 0) searchTask().persist(g_ui);   // 存檔，之後可以接著搜
+        }
+    }
+
+    bool handleInput(u64 down, u64 held, const HidTouchState &, HidAnalogStickState, HidAnalogStickState) override {
+        if (!full_) {
+            // 小浮層：遊戲照常收到按鍵，這裡只看兩組按鍵，其他全部忽略
+            if ((held & g_realCombo) == g_realCombo && (down & g_realCombo)) { enterFull(); return true; }
+            if (held & HidNpadButton_Minus) {
+                const s32 step = 6;
+                if (held & HidNpadButton_AnyLeft)  x_ -= step;
+                if (held & HidNpadButton_AnyRight) x_ += step;
+                if (held & HidNpadButton_AnyUp)    y_ -= step;
+                if (held & HidNpadButton_AnyDown)  y_ += step;
+                clampPos();
+                moved_ = true;
+            } else if (moved_) {
+                savePos();
+                moved_ = false;
+            }
+            return true;
+        }
+        // 完整畫面
+        if (down & HidNpadButton_A) {
+            if (searchTask().tracking()) enterMini();          // 回到小浮層繼續追蹤
+            else openResults();
+            return true;
+        }
+        if (down & HidNpadButton_X) {                            // 停止並查看結果
+            stopAndWait();
+            openResults();
+            return true;
+        }
+        if (down & HidNpadButton_B) {                            // 停止並返回
+            stopAndWait();
+            tsl::goBack();
+            return true;
+        }
+        return true;
+    }
+
+    // 給畫面用
+    bool full() const { return full_; }
+    bool finished() const { return finished_; }
+    const TrackStats &stats() const { return stats_; }
+    s32 x() const { return x_; }
+    s32 y() const { return y_; }
+    u32 tick() const { return tick_; }
+
+private:
+    void enterMini() {
+        full_ = false;
+        if (!g_miniActive) {
+            g_realCombo = tsl::cfg::launchCombo;
+            tsl::cfg::launchCombo = kNeverCombo;
+            g_miniActive = true;
+        }
+        tsl::hlp::requestForeground(false);
+    }
+
+    void enterFull() {
+        restoreCombo();
+        tsl::hlp::requestForeground(true);
+        full_ = true;
+    }
+
+    void stopAndWait() {
+        if (searchTask().tracking()) {
+            searchTask().cancel();
+            searchTask().join();   // 背景一輪最多約 50 毫秒就會停
+        }
+        searchTask().takeFinished();
+        if (searchTask().engine().count() > 0) searchTask().persist(g_ui);
+    }
+
+    static void openResults() {
+        restoreCombo();
+        tsl::goBack();                 // 先回到搜尋頁，再開結果，按 B 才會回到搜尋頁
+        tsl::changeTo<GuiResults>();
+    }
+
+    void clampPos() {
+        x_ = std::max<s32>(0, std::min<s32>(x_, tsl::cfg::FramebufferWidth - kHudW));
+        y_ = std::max<s32>(0, std::min<s32>(y_, tsl::cfg::FramebufferHeight - kHudH));
+    }
+    void loadPos() {
+        if (FILE *f = std::fopen((std::string(kAppDir) + "/hud.txt").c_str(), "r")) {
+            int a = 0, b = 0;
+            if (std::fscanf(f, "%d %d", &a, &b) == 2) { x_ = a; y_ = b; }
+            std::fclose(f);
+        }
+        clampPos();
+    }
+    void savePos() {
+        mkdirs(kAppDir);
+        if (FILE *f = std::fopen((std::string(kAppDir) + "/hud.txt").c_str(), "w")) {
+            std::fprintf(f, "%d %d\n", (int)x_, (int)y_);
+            std::fclose(f);
+        }
+    }
+
+    bool full_ = false, finished_ = false, moved_ = false;
+    TrackStats stats_;
+    s32 x_ = 12, y_ = 12;   // 預設左上角
+    u32 tick_ = 0;
+};
+
+static std::string topValues(const TrackStats &st) {
+    std::string s;
+    for (int i = 0; i < st.topCount; ++i) {
+        const Encoding e = searchTask().engine().encoding((uint8_t)(st.top[i].addr >> 56));
+        if (i) s += "　";
+        s += formatEncoded(e, st.top[i].value);
+    }
+    return s.empty() ? "—" : s;
+}
+
+static const char *stateText(const TrackStats &st, bool finished) {
+    switch (st.state) {
+        case TrackState::WaitingChange: return "請在遊戲裡讓數值變動";
+        case TrackState::Narrowing:     return finished ? "已停止" : "追蹤中…";
+        case TrackState::Near:          return finished ? "已停止" : "快找到了！";
+        case TrackState::Found:         return "找到了！";
+        case TrackState::Lost:          return "全部淘汰了，請重新搜尋";
+    }
+    return "";
+}
+
+void TrackView::draw(tsl::gfx::Renderer *r) {
+    const TrackStats &st = gui_->stats();
+    if (!gui_->full()) {
+        // ── 小浮層：其他地方全部透明 ──
+        r->clearScreen();
+        const s32 x = gui_->x(), y = gui_->y(), w = GuiTrack::kHudW, h = GuiTrack::kHudH;
+        tsl::Color bg = {0x0, 0x0, 0x0, 0xC}, fg = ui::kText;
+        if (st.state == TrackState::Near) { bg = {0x5, 0x4, 0x0, 0xD}; fg = {0xF, 0xE, 0x8, 0xF}; }
+        if (st.state == TrackState::Found) {
+            const bool on = (gui_->tick() / 20) % 2 == 0;   // 綠色閃爍
+            bg = on ? tsl::Color{0x0, 0x7, 0x3, 0xE} : tsl::Color{0x0, 0x4, 0x2, 0xD};
+            fg = {0xD, 0xF, 0xD, 0xF};
+        }
+        if (st.state == TrackState::Lost) bg = {0x5, 0x1, 0x1, 0xD};
+        r->drawRect(x, y, w, h, ui::a(bg));
+        const std::string line1 = "自動追蹤　剩 " + std::to_string(st.alive) + " 筆" + (st.onSd ? "（慢速）" : "");
+        r->drawString(line1.c_str(), false, x + 12, y + 28, 18, ui::a(fg));
+        const std::string line2 = st.state == TrackState::Found ? "找到了！按 Tesla 組合鍵查看" : stateText(st, gui_->finished());
+        r->drawString(line2.c_str(), false, x + 12, y + 58, 18, ui::a(fg));
+        const std::string line3 = r->limitStringLength(topValues(st), false, 17, w - 24);
+        r->drawString(line3.c_str(), false, x + 12, y + 90, 17, ui::a(ui::kSub));
+        return;
+    }
+
+    // ── 完整畫面 ──
+    r->fillScreen(ui::a(tsl::style::color::ColorFrameBackground));
+    r->drawString("自動追蹤", false, 20, 50, 30, ui::a(ui::kText));
+    r->drawString(stateText(st, gui_->finished()), false, 20, 80, 16, ui::a(ui::kSub));
+    s32 y = 140;
+    const std::string alive = "剩下 " + std::to_string(st.alive) + " 筆（第 " + std::to_string(st.round) + " 輪）";
+    r->drawString(alive.c_str(), false, 20, y, 22, ui::a(ui::kText));
+    y += 50;
+    r->drawString("目前最可能的位址：", false, 20, y, 18, ui::a(ui::kSub));
+    y += 36;
+    for (int i = 0; i < st.topCount; ++i) {
+        const Encoding e = searchTask().engine().encoding((uint8_t)(st.top[i].addr >> 56));
+        std::string where;
+        u8 rt; u64 off;
+        if (!searchTask().locate(st.top[i].addr & kAddrMask, rt, off, where)) where = "?";
+        const std::string line = where + "　" + formatEncoded(e, st.top[i].value) + "（變了 " + std::to_string(st.top[i].changes) + " 次）";
+        r->drawString(line.c_str(), false, 30, y, 18, ui::a(ui::kText));
+        y += 34;
+    }
+    y += 20;
+    const char *help = gui_->finished()
+        ? "追蹤結束。按 A 查看結果（可以按 Y 試改確認，或鎖定、做指標搜尋）。"
+        : "繼續在遊戲裡讓數值變動，追蹤會自動縮小範圍。剩 1 筆時浮層會變綠色閃爍。";
+    for (const auto &line : ui::wrapText(r, help, tsl::cfg::FramebufferWidth - 40, 17)) {
+        r->drawString(line.c_str(), false, 20, y, 17, ui::a(ui::kSub));
+        y += 26;
+    }
+    const char *keys = gui_->finished() ? "A 查看結果　B 返回" : "A 回到小浮層　X 停止並看結果　B 停止並返回";
+    r->drawRect(15, tsl::cfg::FramebufferHeight - 73, tsl::cfg::FramebufferWidth - 30, 1, ui::a(ui::kLine));
+    r->drawString(keys, false, 30, tsl::cfg::FramebufferHeight - 30, 18, ui::a(ui::kText));
+}
+
 // ═══════════════ 進階搜尋：主畫面 ═══════════════
-static SearchSettings g_ui;   // 數值存成 char[32]，可以直接存檔
 
 class GuiSearch : public tsl::Gui {
 public:
@@ -466,12 +706,12 @@ public:
         list->addItem(new tsl::elm::CategoryHeader("條件"));
         mode_ = item("搜尋模式", [this]() {
             if (locked()) return;
-            g_ui.mode = (SearchMode)(((int)g_ui.mode + 1) % 4);
+            g_ui.mode = (SearchMode)(((int)g_ui.mode + 1) % 5);
             if (g_ui.mode == SearchMode::Unknown && !isFloatType(g_ui.type)) g_ui.type = ValueType::F32;   // 血條多半是小數
             g_ui.cond = Cond::Equal;
         }, list);
         type_ = item("資料型別", [this]() {
-            if (locked() || g_ui.mode == SearchMode::Smart) return;
+            if (locked() || autoType()) return;
             g_ui.type = (ValueType)(((int)g_ui.type + 1) % 6);
         }, list);
         cond_ = item("比較方式", [this]() {
@@ -495,6 +735,12 @@ public:
             auto &e = searchTask().engine();
             if (e.started() && !e.inSnapshot() && !searchTask().running()) tsl::changeTo<GuiResults>();
         }, list);
+        track_ = item("自動追蹤", [this]() {
+            auto &e = searchTask().engine();
+            if (searchTask().running()) return;
+            if (!e.started() || e.inSnapshot()) { setStatus("請先搜尋一次目前的數值，再開始自動追蹤", ui::Tone::Warn); return; }
+            startTracking();
+        }, list);
         ptr_ = item("指標搜尋結果", []() {
             if (searchTask().pointerCount() && !searchTask().running()) tsl::changeTo<GuiPtrResults>();
         }, list);
@@ -516,6 +762,12 @@ public:
             if (task.lastJob() == JobKind::Scan) {
                 if (r == SearchResult::Ok) {
                     task.persist(g_ui);   // 存檔，退出再進來也能接著搜
+                    // 自動追蹤模式：第一次搜完直接開始追蹤，縮成小浮層
+                    if (g_ui.mode == SearchMode::Track && !task.engine().inSnapshot() && task.engine().count() > 0 &&
+                        task.engine().count() <= SearchTask::kTrackMax) {
+                        startTracking();
+                        return;
+                    }
                     auto &e = task.engine();
                     if (e.inSnapshot())
                         setStatus("還有 " + std::to_string(e.count()) + " 個可能位置（" + task.summary() + "）。在遊戲裡讓它變化，再選「變大了／變小了」接著篩", ui::Tone::Ok);
@@ -546,7 +798,7 @@ private:
         auto *it = new tsl::elm::ListItem(text, "");
         onA(it, [this, it, dst, cap]() {
             if (!valueEnabled(it)) return;
-            const bool f = g_ui.mode == SearchMode::Smart || isFloatType(g_ui.type);
+            const bool f = autoType() || isFloatType(g_ui.type);
             tsl::changeTo<GuiValueEdit>(text_of(it), std::string(dst), f, [this, dst, cap](const std::string &s) {
                 std::snprintf(dst, cap, "%s", s.c_str());
                 refreshLabels();
@@ -560,8 +812,18 @@ private:
         return it == value2_ ? "第二個數值" : it == value3_ ? "第三個數值" : "搜尋數值";
     }
 
+    // 智慧、自動追蹤都會自動試各種存法，不用選型別
+    static bool autoType() { return g_ui.mode == SearchMode::Smart || g_ui.mode == SearchMode::Track; }
+
     bool locked() const { return searchTask().engine().started() || searchTask().running(); }
     bool started() const { return searchTask().engine().started(); }
+
+    void startTracking() {
+        std::string why;
+        if (!searchTask().startTrack(&why)) { setStatus("無法開始追蹤：" + why, ui::Tone::Error); return; }
+        setStatus("追蹤中：回遊戲讓數值變動，左上角浮層會顯示進度");
+        tsl::changeTo<GuiTrack>();
+    }
 
     std::vector<Cond> allowedConds() const {
         if (started()) return {Cond::Equal, Cond::Greater, Cond::Less, Cond::Increased, Cond::Decreased, Cond::Changed, Cond::Unchanged};
@@ -605,8 +867,8 @@ private:
         auto &e = task.engine();
         const bool st = started();
         mode_->setValue(modeName(g_ui.mode), locked());
-        type_->setValue(g_ui.mode == SearchMode::Smart ? "自動（不用選）" : valueTypeName(g_ui.type),
-                        locked() || g_ui.mode == SearchMode::Smart);
+        type_->setValue(autoType() ? "自動（不用選）" : valueTypeName(g_ui.type),
+                        locked() || autoType());
         const auto conds = allowedConds();
         if (!conds.empty() && std::find(conds.begin(), conds.end(), g_ui.cond) == conds.end()) g_ui.cond = conds[0];
         cond_->setValue(conds.empty() ? "第一次不用" : condName(g_ui.cond), conds.size() <= 1);
@@ -615,7 +877,10 @@ private:
         value3_->setValue(valueEnabled(value3_) ? (g_ui.value3[0] ? std::string(g_ui.value3) : "可不填") : "（群組才用）", !valueEnabled(value3_));
         static const char *scopeName[] = {"遊戲資料（建議）", "＋主程式", "全部記憶體"};
         scope_->setValue(scopeName[(int)g_ui.scope % 3], locked());
-        action_->setText(task.running() ? "取消" : !st ? (g_ui.mode == SearchMode::Unknown ? "記下目前記憶體" : "開始搜尋") : "接著搜尋");
+        action_->setText(task.running() ? "取消" : !st ? (g_ui.mode == SearchMode::Unknown ? "記下目前記憶體" :
+                                                          g_ui.mode == SearchMode::Track ? "開始追蹤" : "開始搜尋") : "接著搜尋");
+        track_->setValue(st && !e.inSnapshot() && e.count() <= SearchTask::kTrackMax ? "從目前結果開始" : "—",
+                         !(st && !e.inSnapshot() && e.count() <= SearchTask::kTrackMax));
         if (!st) results_->setValue("—", true);
         else if (e.inSnapshot()) results_->setValue("還太多", true);
         else results_->setValue(std::to_string(e.count()) + " 筆");
@@ -637,11 +902,12 @@ private:
                 "智慧（推薦）：不用選型別，同時試整數、float、double、×10、×100 等各種存法，結果會標出是哪一種。",
                 "群組：輸入 2～3 個畫面上看得到、而且相關的數字（例如血量 120、最大血量 150），只找彼此靠在一起的位置，常常一次就找到。",
                 "未知數值：給血條、體力條這類沒有數字的東西。先記下整份記憶體，之後選「變大了／變小了／沒變」慢慢縮小範圍。",
+                "自動追蹤：輸入目前的數值後開始，畫面縮成左上角的小浮層，你回遊戲一直讓數值變動（買賣、撿錢），程式會自動縮小範圍，剩 1 筆時浮層變綠色閃爍。每次變動之間最好隔幾秒。",
             };
             return std::string("搜尋模式：按 A 切換，第一次搜尋後就不能改。\n目前：") + desc[(int)g_ui.mode];
         }
         if (f == type_) {
-            if (g_ui.mode == SearchMode::Smart) return "智慧模式會自動試各種存法，不用選型別。";
+            if (autoType()) return "智慧模式會自動試各種存法，不用選型別。";
             static const char *desc[] = {
                 "整數 1 byte（0～255）：等級、道具數量這類小數字。",
                 "整數 2 bytes（0～65535）：中等大小的數字。",
@@ -679,10 +945,12 @@ private:
         }
         if (f == action_) {
             if (searchTask().running()) return "取消目前的工作，上一次的結果會保留。";
+            if (!st && g_ui.mode == SearchMode::Track) return "開始追蹤：先用智慧搜尋找出等於這個數值的位址，接著自動縮成小浮層開始追蹤。搜尋那一下遊戲會暫停，追蹤時不會。";
             if (!st && g_ui.mode == SearchMode::Unknown) return "記下目前記憶體：存一份到 SD 卡（可能要幾百 MB，會先確認空間）。之後在遊戲裡讓血條變化，再選「變大了／變小了」接著搜尋。";
             return st ? "接著搜尋：在遊戲裡讓數值變化後按這裡，從上次的結果裡再篩一次。" : "開始搜尋：搜尋時遊戲會暫停，搜完自動繼續。結果存在 SD 卡，退出再進來也能接著搜。";
         }
         if (f == results_) return "查看結果：列出找到的位址（最多 40 筆）。按 Y 可以「試改」確認是哪一個，按 A 鎖定或做指標搜尋。";
+        if (f == track_) return "自動追蹤：從目前的搜尋結果開始邊玩邊篩，不用每次輸入新數字。結果要在 20 萬筆以內。追蹤中按住 − 再按十字鍵可以移動浮層，按 Tesla 組合鍵打開完整畫面。";
         if (f == ptr_) return "指標搜尋的結果：從主程式到數值的路徑，產生的碼重開遊戲也能用。在搜尋結果上按 A →「指標搜尋」產生。";
         if (f == reset_) return "重新開始：清掉目前的結果，換模式、數值或型別時用。";
         return "建議：先用「智慧」模式輸入畫面上的數字；有兩三個相關數字時用「群組」最快；沒有數字的血條用「未知數值」。";
@@ -690,6 +958,7 @@ private:
 
     tsl::elm::ListItem *mode_ = nullptr, *type_ = nullptr, *cond_ = nullptr, *value_ = nullptr, *value2_ = nullptr,
                        *value3_ = nullptr, *scope_ = nullptr, *action_ = nullptr, *results_ = nullptr, *ptr_ = nullptr,
+                       *track_ = nullptr,
                        *reset_ = nullptr;
     std::string statusText_;
     ui::Tone statusTone_ = ui::Tone::Ok;
@@ -1021,7 +1290,13 @@ public:
     // 顯示時才佔用 dmnt session，隱藏時馬上放掉，避免跟 Breeze／EdiZon-SE 搶
     // （背景搜尋中例外，搜完會自動放掉）
     void onShow() override { session().open(); }
-    void onHide() override { session().close(); }
+    void onHide() override {
+        if (g_miniActive) {
+            restoreCombo();
+            g_wantFull = true;
+        }
+        session().close();
+    }
 
     std::unique_ptr<tsl::Gui> loadInitialGui() override {
         session().open();

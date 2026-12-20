@@ -21,6 +21,7 @@ jobs:
           g++ -std=c++17 -Wall -I../include test_search.cpp ../source/search_engine.cpp ../source/cheat_core.cpp -o test_search && ./test_search
           g++ -std=c++17 -Wall -I../include test_pointer.cpp ../source/pointer_search.cpp ../source/search_engine.cpp ../source/cheat_core.cpp -o test_pointer && ./test_pointer
           g++ -std=c++17 -Wall -I../include test_porter.cpp ../source/porter.cpp ../source/search_engine.cpp ../source/cheat_core.cpp -o test_porter && ./test_porter
+          g++ -std=c++17 -Wall -fno-exceptions -I../include test_tracker.cpp ../source/auto_tracker.cpp ../source/search_engine.cpp ../source/cheat_core.cpp -o test_tracker && ./test_tracker
       - name: 合併工具測試
         working-directory: tools
         run: python3 -m unittest tests/test_merge.py

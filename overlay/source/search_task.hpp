@@ -8,6 +8,8 @@
 #include "search_engine.hpp"
 #include "pointer_search.hpp"
 #include "porter.hpp"
+#include "auto_tracker.hpp"
+#include <mutex>
 
 namespace cheattw {
 
@@ -30,7 +32,7 @@ struct SearchSettings {
 };
 
 enum class RestoreResult : u8 { None, Restored, RestoredStale };
-enum class JobKind : u8 { None, Scan, PointerSearch, PointerFilter, Port };
+enum class JobKind : u8 { None, Scan, PointerSearch, PointerFilter, Port, Track };
 
 class SearchTask {
 public:
@@ -52,6 +54,12 @@ public:
     // ── 跨版本移植：拿 db/{TID}/other/ 裡其他版本的碼 ──
     bool startPort(std::string *why = nullptr);
     const std::vector<PortResult> &portResults() const { return portResults_; }
+
+    // ── 自動追蹤：從目前的搜尋結果開始，在背景邊玩邊篩（不暫停遊戲） ──
+    static constexpr u64 kTrackMax = 200000;   // 超過就先用一般搜尋縮小
+    bool startTrack(std::string *why = nullptr);
+    bool tracking() const { return running_ && job_ == JobKind::Track; }
+    TrackStats trackStats() const { std::lock_guard<std::mutex> g(statsMutex_); return trackStats_; }
 
     // ── 共用 ──
     std::string summary() const { return summary_; }
@@ -77,6 +85,7 @@ private:
     void runPointerSearch();
     void runPointerFilter();
     void runPort();
+    void runTrack();
 
     Thread thread_{};
     bool threadValid_ = false;
@@ -92,6 +101,9 @@ private:
     u64 ptrTarget_ = 0;
     Encoding ptrEnc_ = {ValueType::U32, 1};
     std::vector<PortResult> portResults_;
+    AutoTracker tracker_;
+    TrackStats trackStats_;
+    mutable std::mutex statsMutex_;
     char summary_[160] = {};
 };
 

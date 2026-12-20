@@ -30,7 +30,8 @@ enum class Cond : uint8_t {
     Changed,     // 有變
     Unchanged,   // 沒變
 };
-enum class SearchMode : uint8_t { Normal, Smart, Group, Unknown };
+// Track（自動追蹤）：第一次跟智慧搜尋一樣，之後交給 AutoTracker 在背景邊玩邊篩
+enum class SearchMode : uint8_t { Normal, Smart, Group, Unknown, Track };
 
 const char *valueTypeName(ValueType t);
 const char *condName(Cond c);
@@ -118,6 +119,10 @@ public:
     size_t peek(Candidate *out, size_t max, uint64_t offset);
     // 群組模式：找出 addr 附近其他數值的相對位置（顯示用），回傳找到幾個
     int groupNeighbors(MemoryReader &mem, uint64_t addr, int32_t *outOffsets);
+
+    // 自動追蹤找到後：用 path 這個候選檔取代目前結果（存法編號沿用）
+    bool adoptCandidates(const std::string &path, uint64_t count);
+    std::string candidatePath() const { return pathFor(slot_); }
 
     // 存檔／讀檔：overlay 關掉再打開後能接著搜尋。讀檔會確認檔案還在、大小對得上
     bool saveState(const std::string &path) const;

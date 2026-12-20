@@ -264,6 +264,19 @@ bool SearchTask::startPointerFilter(u64 newTarget, std::string *why) {
     return launch(JobKind::PointerFilter, why);
 }
 
+bool SearchTask::startTrack(std::string *why) {
+    auto &e = g_engine;
+    if (!e.started() || e.inSnapshot()) { if (why) *why = "請先搜尋一次目前的數值"; return false; }
+    if (e.count() == 0) { if (why) *why = "目前沒有結果可以追蹤"; return false; }
+    if (e.count() > kTrackMax) { if (why) *why = "結果太多（超過 20 萬筆），請先用一般搜尋再縮小一次"; return false; }
+    {
+        std::lock_guard<std::mutex> g(statsMutex_);
+        trackStats_ = TrackStats{};
+        trackStats_.alive = e.count();
+    }
+    return launch(JobKind::Track, why);
+}
+
 bool SearchTask::startPort(std::string *why) {
     return launch(JobKind::Port, why);
 }
@@ -292,16 +305,18 @@ Encoding SearchTask::pointerEncoding() const {
 void SearchTask::threadMain(void *arg) {
     auto *self = static_cast<SearchTask *>(arg);
     const u64 t0 = armTicksToNs(armGetSystemTick());
-    // 暫停遊戲，數值才不會在途中變動；做完一定要恢復
-    dmntchtPauseCheatProcess();
+    // 暫停遊戲，數值才不會在途中變動；做完一定要恢復（自動追蹤要邊玩邊做，不暫停）
+    const bool pause = self->job_ != JobKind::Track;
+    if (pause) dmntchtPauseCheatProcess();
     switch (self->job_) {
         case JobKind::Scan:          self->runScan(); break;
         case JobKind::PointerSearch: self->runPointerSearch(); break;
         case JobKind::PointerFilter: self->runPointerFilter(); break;
         case JobKind::Port:          self->runPort(); break;
+        case JobKind::Track:         self->runTrack(); break;
         default: break;
     }
-    dmntchtResumeCheatProcess();
+    if (pause) dmntchtResumeCheatProcess();
 
     const u64 sec = (armTicksToNs(armGetSystemTick()) - t0) / 1000000000ull;
     const size_t len = std::strlen(self->summary_);
@@ -389,6 +404,37 @@ void SearchTask::runPort() {
     for (auto &r : portResults_) { portable += r.portable; ok += r.ok; high += r.ok && r.votes >= 2; }
     std::snprintf(summary_, sizeof(summary_), "%zu 條碼中 %zu 條是指標碼，成功 %zu 條（信心高 %zu）",
                   cheats.size(), portable, ok, high);
+}
+
+void SearchTask::runTrack() {
+    Encoding enc[SearchEngine::kMaxEnc];
+    for (uint8_t i = 0; i < SearchEngine::kMaxEnc; ++i) enc[i] = g_engine.encoding(i);
+    if (!tracker_.begin(g_engine.candidatePath(), g_engine.count(), enc, SearchEngine::kMaxEnc, kSearchDir)) {
+        last_ = SearchResult::IoError;
+        return;
+    }
+    DmntReader reader(SearchScope::All);
+    TrackStats st;
+    while (!progress_.cancel) {
+        st = tracker_.step(reader);
+        {
+            std::lock_guard<std::mutex> g(statsMutex_);
+            trackStats_ = st;
+        }
+        progress_.done = st.round;
+        if (st.state == TrackState::Found || st.state == TrackState::Lost) break;
+        // 等到下一輪；切成小段才能很快回應「停止」
+        for (u32 waited = 0; waited < tracker_.intervalMs() && !progress_.cancel; waited += 50) svcSleepThread(50'000'000ull);
+    }
+    // 剩下的交還給搜尋引擎：一般的結果畫面、試改、鎖定、指標搜尋都能接手
+    if (st.alive > 0) {
+        const std::string out = std::string(kSearchDir) + "/track_out.bin";
+        const uint64_t n = tracker_.exportCandidates(out);
+        if (n > 0) g_engine.adoptCandidates(out, n);
+    }
+    tracker_.end();
+    last_ = st.state == TrackState::Lost ? SearchResult::NotStarted : SearchResult::Ok;
+    std::snprintf(summary_, sizeof(summary_), "追蹤 %u 輪，剩 %llu 筆", st.round, (unsigned long long)st.alive);
 }
 
 bool SearchTask::locate(u64 addr, u8 &regionType, u64 &offset, std::string &label) const {
