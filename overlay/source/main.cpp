@@ -1148,6 +1148,215 @@ private:
     u32 tick_ = 0;
 };
 
+// ═══════════════ 一鍵生成（沒有數字）：血條、氣條 ═══════════════
+// 用「未知數值」：先記下整份記憶體，之後只要回答「變少了／變多了／沒變」。
+// 先用小數 float 找（血條最常見），找不到再改用整數重來。
+class GuiQuickBar : public tsl::Gui {
+public:
+    explicit GuiQuickBar(std::string label) : label_(std::move(label)) {}
+
+    tsl::elm::Element *createUI() override {
+        auto frame = new tsl::elm::OverlayFrame("一鍵生成：" + label_, "沒有數字的血條、氣條");
+        auto list = new tsl::elm::List();
+        list->addItem(new ui::StatusBar([this](std::string &t, ui::Tone &tone) {
+            if (st_ == St::Scanning && searchTask().running()) { t = jobProgress(); tone = ui::Tone::Warn; return; }
+            if (st_ == St::Generating || st_ == St::Done) { t = maker_.msg(); tone = maker_.tone(); return; }
+            t = msg_;
+            tone = tone_;
+        }));
+        action_ = item(list, [this]() { onAction(); });
+        list->addItem(new tsl::elm::CategoryHeader("回遊戲後，「" + label_ + "」…"));
+        dec_ = item(list, [this]() { answer(Cond::Decreased); });
+        inc_ = item(list, [this]() { answer(Cond::Increased); });
+        same_ = item(list, [this]() { answer(Cond::Unchanged); });
+        list->addItem(new tsl::elm::CategoryHeader("其他"));
+        results_ = item(list, [this]() {
+            auto &e = searchTask().engine();
+            if (st_ == St::Ask && !e.inSnapshot() && e.count() > 0 && e.count() <= 40) tsl::changeTo<GuiResults>();
+        });
+        restart_ = item(list, [this]() {
+            if (searchTask().running() || maker_.busy()) return;
+            searchTask().reset();
+            maker_.clear();
+            st_ = St::First;
+            set(firstHint(), ui::Tone::Ok);
+        });
+        if (searchTask().running()) set("背景還有工作在跑（例如自動追蹤），請先到進階搜尋取消", ui::Tone::Error);
+        else set(firstHint(), ui::Tone::Ok);
+        refresh();
+        frame->setContent(new ui::SplitView(list, new ui::HelpBox([this]() { return help(); }), 200));
+        return frame;
+    }
+
+    void update() override {
+        maker_.poll();
+        if (st_ == St::Found && maker_.busy()) st_ = St::Generating;
+        if ((st_ == St::Found || st_ == St::Generating) && maker_.done()) st_ = St::Done;
+        if (st_ == St::Scanning && !searchTask().running() && searchTask().takeFinished()) onScanDone();
+        if (askOnFound_) { askOnFound_ = false; maker_.askValue(label_); }
+        if (++tick_ % 15 == 0) refresh();
+    }
+
+private:
+    enum class St : u8 { First, Scanning, Ask, Found, Generating, Done };
+
+    template <typename F>
+    tsl::elm::ListItem *item(tsl::elm::List *list, F fn) {
+        auto *it = new tsl::elm::ListItem("", "");
+        onA(it, [this, fn]() { fn(); refresh(); });
+        list->addItem(it);
+        return it;
+    }
+
+    void set(const std::string &m, ui::Tone t) { msg_ = m; tone_ = t; }
+
+    std::string firstHint() const {
+        return std::string("先讓「") + label_ + "」保持不動，按 A 記下目前記憶體（用" +
+               (type_ == ValueType::F32 ? "小數" : "整數") + "找；要幾百 MB 的 SD 空間）";
+    }
+
+    void onAction() {
+        auto &task = searchTask();
+        switch (st_) {
+            case St::First: {
+                if (task.running()) return;
+                task.reset();
+                ScanSpec spec;
+                spec.mode = SearchMode::Unknown;
+                spec.type = type_;
+                std::string why;
+                lastCount_ = 0;
+                sameRounds_ = 0;
+                if (task.startScan(true, spec, SearchScope::Data, &why)) { st_ = St::Scanning; firstScan_ = true; }
+                else set("無法開始：" + why, ui::Tone::Error);
+                break;
+            }
+            case St::Scanning: task.cancel(); break;
+            case St::Found: maker_.askValue(label_); break;
+            case St::Done:
+                maker_.clear();
+                task.reset();
+                st_ = St::First;
+                set(firstHint(), ui::Tone::Ok);
+                break;
+            default: break;
+        }
+    }
+
+    void answer(Cond c) {
+        if (st_ != St::Ask || searchTask().running()) return;
+        ScanSpec spec;
+        spec.cond = c;
+        std::string why;
+        lastCond_ = c;
+        if (searchTask().startScan(false, spec, SearchScope::Data, &why)) { st_ = St::Scanning; firstScan_ = false; }
+        else set("無法開始：" + why, ui::Tone::Error);
+    }
+
+    void onScanDone() {
+        auto &e = searchTask().engine();
+        const SearchResult r = searchTask().lastResult();
+        if (r == SearchResult::Cancelled) {
+            st_ = firstScan_ ? St::First : St::Ask;
+            set(firstScan_ ? firstHint() : "已取消，這次的回答不算，可以重新回答", ui::Tone::Warn);
+            return;
+        }
+        if (r != SearchResult::Ok) {
+            st_ = firstScan_ ? St::First : St::Ask;
+            set(std::string(searchResultText(r)) + (r == SearchResult::NoSpace ? "：SD 卡空間不夠，請清出空間再試" : ""),
+                ui::Tone::Error);
+            return;
+        }
+        if (firstScan_) {
+            st_ = St::Ask;
+            set("記好了。回遊戲讓「" + label_ + "」變一下（或刻意不動），再選下面對應的答案", ui::Tone::Ok);
+            return;
+        }
+        const u64 n = e.count();
+        if (n == 0) {
+            // 這種存法找不到：小數換整數重來；整數也沒有就建議進階搜尋
+            searchTask().reset();
+            st_ = St::First;
+            if (type_ == ValueType::F32) {
+                type_ = ValueType::U32;
+                set("用小數找不到，改用整數重來：" + firstHint(), ui::Tone::Warn);
+            } else {
+                type_ = ValueType::F32;
+                set("小數、整數都找不到（可能回答錯了，或遊戲存法特殊），可以重來一次或用進階搜尋", ui::Tone::Error);
+            }
+            return;
+        }
+        if (e.inSnapshot()) {
+            st_ = St::Ask;
+            set("還有很多可能位置，繼續：回遊戲讓它變一下或刻意不動，再選答案", ui::Tone::Ok);
+            return;
+        }
+        // 一次篩不掉（「沒變」本來就篩得少，不算）：同一個值存了好幾份
+        if (lastCond_ != Cond::Unchanged) sameRounds_ = (n == lastCount_) ? sameRounds_ + 1 : 0;
+        lastCount_ = n;
+        if (n == 1 || (n <= 4 && sameRounds_ >= 2)) {
+            st_ = St::Found;
+            set("找到了！輸入要鎖定的數值就會產生金手指（建議用補滿時的數值）", ui::Tone::Ok);
+            searchTask().persist(g_ui);
+            askOnFound_ = true;
+            return;
+        }
+        st_ = St::Ask;
+        set("還有 " + std::to_string(n) + " 筆，繼續回答" + (n <= 40 ? "；也可以「查看結果」按 Y 試改確認" : ""), ui::Tone::Ok);
+    }
+
+    void refresh() {
+        auto &e = searchTask().engine();
+        const char *a = "";
+        switch (st_) {
+            case St::First:      a = "記下目前記憶體"; break;
+            case St::Scanning:   a = "取消"; break;
+            case St::Ask:        a = "（回答下面的問題）"; break;
+            case St::Found:      a = "產生金手指"; break;
+            case St::Generating: a = "產生中…"; break;
+            case St::Done:       a = "再找一次"; break;
+        }
+        action_->setText(a);
+        const bool ask = st_ == St::Ask;
+        const bool hp = label_ == "血量";
+        dec_->setText(hp ? "變少了（被打）" : "變少了（用掉）");
+        inc_->setText(hp ? "變多了（補血）" : "變多了（集氣、撿到）");
+        same_->setText("沒變（刻意不動）");
+        dec_->setValue("", !ask);
+        inc_->setValue("", !ask);
+        same_->setValue("", !ask);
+        const bool canView = ask && !e.inSnapshot() && e.count() > 0 && e.count() <= 40;
+        results_->setText("查看結果（按 Y 試改）");
+        results_->setValue(canView ? std::to_string(e.count()) + " 筆" : "—", !canView);
+        restart_->setText("重新開始");
+        restart_->setValue("", searchTask().running() || maker_.busy());
+    }
+
+    std::string help() {
+        auto *f = getFocusedElement();
+        if (f == same_) return "沒變：一段時間都沒讓它變（不被打、不用招），用來排除一直在變的位址。多按幾次很有用，每次隔幾秒。";
+        if (f == dec_ || f == inc_) return "照實回答剛剛的變化。答錯會把正確的位址篩掉，不確定就按「重新開始」。";
+        if (f == results_) return "剩 40 筆以內可以列出來，按 Y 暫時改成 999，回遊戲看血條有沒有變，確認是哪一個。";
+        if (f == restart_) return "重新開始：清掉這次的記錄，從記下記憶體重來。";
+        return "步驟：\n1. 保持不動，記下目前記憶體\n2. 回遊戲：被打一下 → 選「變少了」；一陣子不動 → 選「沒變」\n3. 重複幾次，剩 1 筆就自動跳出輸入鎖定數值\n\n"
+               "格鬥遊戲建議在訓練模式做（關掉自動回血）。先用小數找，找不到會自動改用整數。\n"
+               "產生的碼加入後保持關閉，到首頁開啟。鎖血只適合單機或訓練模式。";
+    }
+
+    std::string label_, msg_;
+    ui::Tone tone_ = ui::Tone::Ok;
+    St st_ = St::First;
+    ValueType type_ = ValueType::F32;
+    Cond lastCond_ = Cond::Decreased;
+    bool firstScan_ = true, askOnFound_ = false;
+    u64 lastCount_ = 0;
+    int sameRounds_ = 0;
+    u32 tick_ = 0;
+    CheatMaker maker_{"[一鍵]"};
+    tsl::elm::ListItem *action_ = nullptr, *dec_ = nullptr, *inc_ = nullptr, *same_ = nullptr, *results_ = nullptr,
+                       *restart_ = nullptr;
+};
+
 // ═══════════════ 一鍵生成：選項目 → 先查碼庫 → 引導搜尋 → 產生大氣層金手指 ═══════════════
 // 引導搜尋：只要輸入畫面上的數字，模式、型別、範圍全部自動（智慧搜尋，找不到再自動擴大範圍）。
 // 剩 1 筆（或剩幾筆一直篩不掉、數值都一樣）就算找到，接著輸入要鎖定的數值，用 CheatMaker 產生。
@@ -1167,7 +1376,7 @@ public:
         action_ = new tsl::elm::ListItem("");
         onA(action_, [this]() { onAction(); });
         list->addItem(action_);
-        track_ = new tsl::elm::ListItem("看不到數字、或數字一直變");
+        track_ = new tsl::elm::ListItem("看不到數字（血條）／數字一直變");
         onA(track_, [this]() { onTrack(); });
         list->addItem(track_);
         restart_ = new tsl::elm::ListItem("重新開始");
@@ -1271,7 +1480,7 @@ private:
                 return;
             }
             st_ = St::AskFirst;
-            set(first_ ? "找不到這個數字。可能不是直接存的，試試「看不到數字、或數字一直變」"
+            set(first_ ? "找不到這個數字。可能不是直接存的，試試血條模式"
                        : "沒有符合的了（可能輸入錯，或遊戲把數值藏起來），請重新開始", ui::Tone::Error);
             return;
         }
@@ -1298,12 +1507,8 @@ private:
             tsl::changeTo<GuiTrack>();
             return;
         }
-        // 還沒搜過、或畫面上沒有數字：交給進階搜尋的「未知數值」
-        searchTask().reset();
-        g_ui.mode = SearchMode::Unknown;
-        g_ui.type = ValueType::F32;
-        g_ui.cond = Cond::Equal;
-        tsl::changeTo<GuiSearch>();
+        // 畫面上沒有數字（血條、氣條）：改成只回答「變少了／變多了／沒變」
+        tsl::changeTo<GuiQuickBar>(label_);
     }
 
     void refresh() {
@@ -1318,7 +1523,7 @@ private:
         }
         action_->setText(a);
         const bool canTrack = st_ == St::AskNext && searchTask().engine().count() <= SearchTask::kTrackMax;
-        track_->setValue(st_ == St::AskNext ? (canTrack ? "改用自動追蹤" : "—") : st_ == St::AskFirst ? "未知數值" : "—",
+        track_->setValue(st_ == St::AskNext ? (canTrack ? "改用自動追蹤" : "—") : st_ == St::AskFirst ? "血條模式" : "—",
                          !(st_ == St::AskFirst || canTrack));
         restart_->setValue("", searchTask().running() || maker_.busy());
     }
@@ -1327,7 +1532,7 @@ private:
         auto *f = getFocusedElement();
         if (f == track_)
             return st_ == St::AskNext ? "改用自動追蹤：從目前剩下的結果開始，你回遊戲讓數值一直變，程式自動縮小範圍，找到後在完整畫面按 Y 產生。"
-                                      : "畫面上沒有數字（例如血條）：改用進階搜尋的「未知數值」，用「變大了／變小了」慢慢縮小範圍。";
+                                      : "畫面上沒有數字（例如格鬥遊戲的血條、氣條）：改成血條模式，只要回答「變少了／變多了／沒變」。";
         if (f == restart_) return "重新開始：從輸入第一個數字重來。";
         return "步驟：\n1. 輸入畫面上的「" + label_ + "」數字\n2. 回遊戲讓它變一下（買賣、被打、撿東西）\n3. 輸入新的數字，通常 2～3 次就找到\n"
                "4. 輸入要鎖定的數值，自動產生大氣層金手指（加入後保持關閉，到首頁開啟）\n\n"
