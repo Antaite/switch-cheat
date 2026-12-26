@@ -65,6 +65,8 @@ public:
 
     // ── 共用 ──
     std::string summary() const { return summary_; }
+    // 預估剩下的時間（「約剩 1 分 20 秒」）；剛開始還估不準時回傳空字串
+    std::string etaText() const;
     void cancel() { progress_.cancel = true; }
     // overlay 結束前呼叫：等背景工作結束
     void join() { if (threadValid_) { threadWaitForExit(&thread_); threadClose(&thread_); threadValid_ = false; } }
@@ -96,6 +98,7 @@ private:
     SearchProgress progress_;
     SearchResult last_ = SearchResult::NotStarted;
     JobKind job_ = JobKind::None;
+    u64 startNs_ = 0;
 
     bool first_ = true;
     ScanSpec spec_;

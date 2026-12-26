@@ -7,7 +7,11 @@
 namespace cheattw {
 
 namespace {
-constexpr uint64_t kWin = 4096;
+constexpr uint64_t kGap = 16 * 1024;
+inline size_t recWidth(const TrackRec &r, const Encoding *enc, uint8_t encCount) {
+    const uint8_t ei = (uint8_t)(r.addr >> 56) < encCount ? (uint8_t)(r.addr >> 56) : 0;
+    return valueSize(enc[ei].type);
+}
 }
 
 bool AutoTracker::begin(const std::string &candPath, uint64_t count, const Encoding *enc, uint8_t encCount,
@@ -18,6 +22,8 @@ bool AutoTracker::begin(const std::string &candPath, uint64_t count, const Encod
     encCount_ = std::min<uint8_t>(std::max<uint8_t>(encCount, 1), SearchEngine::kMaxEnc);
     for (uint8_t i = 0; i < encCount_; ++i) enc_[i] = enc[i];
     round_ = 0;
+    if (!win_) win_ = static_cast<uint8_t *>(std::malloc(kWinMax));
+    winCap_ = win_ ? kWinMax : kWinSmall;
     evidence_ = evidenceNext_ = false;
     activity_ = activityNext_ = 0;
 
@@ -57,6 +63,9 @@ bool AutoTracker::begin(const std::string &candPath, uint64_t count, const Encod
 void AutoTracker::end() {
     std::free(ram_);   // 真的把記憶體還回去
     ram_ = nullptr;
+    std::free(win_);
+    win_ = nullptr;
+    winLen_ = 0;
     ramN_ = 0;
     if (!workDir_.empty()) {
         std::remove(sdPath(0).c_str());
@@ -66,16 +75,25 @@ void AutoTracker::end() {
     sdCount_ = 0;
 }
 
-bool AutoTracker::readValue(MemoryReader &mem, const TrackRec &r, uint64_t &out) {
+bool AutoTracker::readValue(MemoryReader &mem, const TrackRec *recs, size_t i, size_t n, uint64_t &out) {
+    const TrackRec &r = recs[i];
     const uint64_t addr = r.addr & kAddrMask;
-    const uint8_t ei = (uint8_t)(r.addr >> 56) < encCount_ ? (uint8_t)(r.addr >> 56) : 0;
-    const size_t w = valueSize(enc_[ei].type);
+    const size_t w = recWidth(r, enc_, encCount_);
+    uint8_t *buf = win_ ? win_ : winSmall_;
     if (!(winLen_ && addr >= winBase_ && addr + w <= winBase_ + winLen_)) {
-        winBase_ = addr & ~(kWin - 1);
-        winLen_ = kWin;
-        winOk_ = mem.read(winBase_, win_, kWin);
+        // 往後看：空隙小的候選併進同一次讀取，只讀需要的範圍
+        uint64_t end = addr + w;
+        for (size_t j = i + 1; j < n; ++j) {
+            const uint64_t a = recs[j].addr & kAddrMask;
+            const uint64_t e = a + recWidth(recs[j], enc_, encCount_);
+            if (a > end + kGap || e - addr > winCap_) break;
+            end = std::max(end, e);
+        }
+        winBase_ = addr;
+        winLen_ = end - addr;
+        winOk_ = mem.read(winBase_, buf, (size_t)winLen_);
         if (!winOk_) {
-            // 整頁讀不到時，退回只讀這一個值（可能剛好在區段邊界）
+            // 合併的範圍讀不到（可能跨過區段邊界）：退回只讀這一個值
             winLen_ = 0;
             out = 0;
             return mem.read(addr, &out, w);
@@ -83,7 +101,7 @@ bool AutoTracker::readValue(MemoryReader &mem, const TrackRec &r, uint64_t &out)
     }
     if (!winOk_) return false;
     out = 0;
-    std::memcpy(&out, win_ + (addr - winBase_), w);
+    std::memcpy(&out, buf + (addr - winBase_), w);
     return true;
 }
 
@@ -173,7 +191,7 @@ TrackStats AutoTracker::step(MemoryReader &mem) {
         for (size_t i = 0; i < ramN_; ++i) {
             TrackRec r = ram_[i];
             uint64_t cur = 0;
-            const bool ok = readValue(mem, r, cur);
+            const bool ok = readValue(mem, ram_, i, ramN_, cur);
             if (!judge(r, cur, ok)) continue;
             ram_[keep++] = r;
             considerTop(r, st);
@@ -202,7 +220,7 @@ TrackStats AutoTracker::step(MemoryReader &mem) {
         for (size_t i = 0; i < n; ++i) {
             TrackRec r = bufIn[i];
             uint64_t cur = 0;
-            const bool ok = readValue(mem, r, cur);
+            const bool ok = readValue(mem, bufIn, i, n, cur);
             if (!judge(r, cur, ok)) continue;
             bufOut[nOut++] = r;
             ++keep;

@@ -1,4 +1,5 @@
 #include "porter.hpp"
+#include "pointer_search.hpp"
 #include <algorithm>
 #include <cstring>
 #include <map>
@@ -66,9 +67,11 @@ bool Porter::parse(const Cheat &c, uint64_t &base, uint8_t &reg, std::vector<uin
     return true;
 }
 
-std::vector<PortResult> Porter::portAll(MemoryReader &mem, uint64_t mainBase,
+std::vector<PortResult> Porter::portAll(MemoryReader &rawMem, uint64_t mainBase,
                                         const std::vector<Region> &mainRw, const std::vector<Region> &valid,
                                         const std::vector<Cheat> &cheats, uint64_t window, SearchProgress &p) {
+    // 很多碼共用同一段指標路徑：同一段記憶體只讀一次
+    CachedReader mem(rawMem);
     struct Item { size_t idx; uint64_t base; std::vector<uint64_t> derefs; std::vector<int64_t> deltas; };
     std::vector<PortResult> results(cheats.size());
     std::vector<Item> items;

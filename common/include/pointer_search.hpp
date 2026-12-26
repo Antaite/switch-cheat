@@ -6,8 +6,12 @@
 //   第 2 層：再找指向第 1 層那些位置的指標……最多 3 層
 //   指標本身放在主程式範圍內 → 找到一條完整路徑
 //
+// 加快：記憶體只掃 1 遍。掃的時候把「值看起來是指標」的位置（位置, 值）寫成一張表到 SD 卡，
+//       第 1 層同時就找完；第 2、3 層改成讀這張表（通常只有記憶體的一小部分），不用再掃整個記憶體。
+//       SD 卡寫不下時自動退回「每層掃一次記憶體」。
+//
 // 記憶體：每層最多記 4096 個節點（每個 16 bytes），只在搜尋時配置，搜完就釋放；
-//         讀取用 64KB 區塊；找到的路徑直接寫進 SD 卡。
+//         讀取用 512KB 區塊（配置不到就退小）；找到的路徑直接寫進 SD 卡。
 #pragma once
 #include <cstdint>
 #include <string>
@@ -27,6 +31,22 @@ struct PtrConfig {
     uint32_t maxOffset = 0x800;
     size_t maxPerLevel = 4096;
     size_t maxChains = 20000;
+};
+
+// 讀取快取：同一段 512 bytes 只跟系統要一次（驗證指標、跨版本移植時很多路徑共用同一段記憶體）
+class CachedReader : public MemoryReader {
+public:
+    explicit CachedReader(MemoryReader &inner);
+    ~CachedReader() override;
+    size_t regions(Region *out, size_t max) override { return inner_.regions(out, max); }
+    bool read(uint64_t addr, void *buf, size_t size) override;
+
+private:
+    static constexpr size_t kPages = 128, kPage = 512;   // 128 段 × 512 bytes = 64KB
+    MemoryReader &inner_;
+    uint8_t *data_ = nullptr;          // kPages × kPage
+    uint64_t tag_[kPages];
+    uint8_t state_[kPages];            // 0 = 空、1 = 有資料、2 = 整頁讀不到
 };
 
 class PointerSearch {

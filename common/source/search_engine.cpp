@@ -2,6 +2,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdlib>
+#include <cfloat>
 #include <cstring>
 #include <sys/statvfs.h>
 
@@ -81,6 +82,7 @@ const char *searchResultText(SearchResult r) {
         case SearchResult::NotStarted: return "請先做第一次搜尋";
         case SearchResult::NoSpace:    return "SD 卡空間不夠存記憶體快照";
         case SearchResult::BadSpec:    return "這個模式不能用這種比較方式";
+        case SearchResult::NoMemory:   return "插件可用的記憶體不夠，請關掉其他 Tesla 插件再試";
     }
     return "?";
 }
@@ -219,6 +221,132 @@ bool SearchEngine::match(const Encoding &e, size_t ei, Cond c, uint64_t cur, uin
     return false;
 }
 
+// ───────────────────────── 緩衝、讀取、比對範圍 ─────────────────────────
+
+bool SearchEngine::acquire(bool needSnap) {
+    release();
+    static const size_t chunks[] = {kBigChunk, 256 * 1024, kChunk};
+    static const size_t ios[] = {kIoBuf, 32 * 1024};
+    for (size_t io : ios) {
+        for (size_t c : chunks) {
+            size_t total = c + 2 * kMaxWindow + 2 * io + kGroupCap * sizeof(Candidate);
+            if (needSnap) total += c + 2 * (c / 8);
+            block_ = static_cast<uint8_t *>(std::malloc(total));
+            if (!block_) continue;
+            uint8_t *q = block_;
+            chunk_ = q;  q += c + 2 * kMaxWindow;
+            inBuf_ = q;  q += io;
+            outBuf_ = q; q += io;
+            group_ = reinterpret_cast<Candidate *>(q); q += kGroupCap * sizeof(Candidate);
+            if (needSnap) {
+                snap_ = q;    q += c;
+                bitsIn_ = q;  q += c / 8;
+                bitsOut_ = q;
+            } else {
+                snap_ = bitsIn_ = bitsOut_ = nullptr;
+            }
+            chunkCap_ = c;
+            ioCap_ = io;
+            return true;
+        }
+    }
+    return false;
+}
+
+void SearchEngine::release() {
+    std::free(block_);
+    block_ = nullptr;
+    chunk_ = snap_ = bitsIn_ = bitsOut_ = inBuf_ = outBuf_ = nullptr;
+    group_ = nullptr;
+}
+
+uint64_t SearchEngine::readBlock(MemoryReader &mem, uint64_t addr, uint8_t *buf, size_t n) {
+    const size_t pieces = (n + kChunk - 1) / kChunk;
+    const uint64_t all = pieces >= 64 ? ~0ull : ((1ull << pieces) - 1);
+    if (mem.read(addr, buf, n)) return all;
+    if (pieces <= 1) return 0;
+    uint64_t ok = 0;
+    for (size_t k = 0; k < pieces; ++k) {
+        const size_t off = k * kChunk, m = std::min(kChunk, n - off);
+        if (mem.read(addr + off, buf + off, m)) ok |= 1ull << k;
+    }
+    return ok;
+}
+
+namespace {
+// 小數「等於」：找出所有 fabs((double)x − b) ≤ tol 的 x 的位元範圍（b、tol 都 > 0，範圍不跨 0）
+// pred 隨位元遞增是 假…真…假，所以用二分搜尋找兩端
+template <typename F, typename U>
+bool floatBits(double b, double tol, U maxFinite, U &lo, U &hi) {
+    auto pred = [&](U bits) { F x; std::memcpy(&x, &bits, sizeof(F)); return std::fabs((double)x - b) <= tol; };
+    F nearest = (F)b;
+    U mid;
+    std::memcpy(&mid, &nearest, sizeof(F));
+    if (mid > maxFinite) return false;
+    if (!pred(mid)) {   // 最接近的值不符合：試前後一格
+        if (mid > 0 && pred(mid - 1)) --mid;
+        else if (mid < maxFinite && pred(mid + 1)) ++mid;
+        else return false;
+    }
+    U a = 0, z = mid;                       // 下界：[0, mid] 裡第一個真
+    while (a < z) { U m = a + (z - a) / 2; if (pred(m)) z = m; else a = m + 1; }
+    lo = a;
+    a = mid; z = maxFinite;                 // 上界：[mid, max] 裡最後一個真
+    while (a < z) { U m = a + (z - a + 1) / 2; if (pred(m)) a = m; else z = m - 1; }
+    hi = a;
+    return true;
+}
+} // namespace
+
+void SearchEngine::prepareRanges(Cond c) {
+    for (size_t i = 0; i < encCount_; ++i) {
+        const Encoding &e = enc_[i];
+        width_[i] = (uint8_t)valueSize(e.type);
+        mask_[i] = widthMask(e.type);
+        fast_[i] = false;
+        never_[i] = false;
+        lo_[i] = 0;
+        span_[i] = 0;
+        if (!isFloat(e.type)) {
+            const uint64_t t = target_[i], m = mask_[i];
+            switch (c) {
+                case Cond::Equal:
+                    if (!targetValid_[i]) never_[i] = true;
+                    else { lo_[i] = t; span_[i] = 0; fast_[i] = true; }
+                    break;
+                case Cond::Greater:
+                    if (t >= m) never_[i] = true;
+                    else { lo_[i] = t + 1; span_[i] = m - lo_[i]; fast_[i] = true; }
+                    break;
+                case Cond::Less:
+                    if (t == 0) never_[i] = true;
+                    else { lo_[i] = 0; span_[i] = t - 1; fast_[i] = true; }
+                    break;
+                default: break;   // 跟上次比的條件：逐筆比
+            }
+            continue;
+        }
+        if (c != Cond::Equal) continue;
+        // 小數等於：跟 match() 同樣的容許誤差，換算成位元範圍
+        const double b = targetValue_, tol = std::fmax(1e-3, std::fabs(b) * 1e-4);
+        if (b - tol <= 0 && b + tol >= 0) continue;   // 範圍跨過 0：逐筆比
+        const double mag = std::fabs(b);
+        const uint64_t sign = b < 0 ? (e.type == ValueType::F32 ? 0x80000000ull : 0x8000000000000000ull) : 0;
+        if (e.type == ValueType::F32) {
+            uint32_t lo, hi;
+            if (!floatBits<float, uint32_t>(mag, tol, 0x7F7FFFFFu, lo, hi)) { never_[i] = true; continue; }
+            lo_[i] = sign | lo;
+            span_[i] = hi - lo;
+        } else {
+            uint64_t lo, hi;
+            if (!floatBits<double, uint64_t>(mag, tol, 0x7FEFFFFFFFFFFFFFull, lo, hi)) { never_[i] = true; continue; }
+            lo_[i] = sign | lo;
+            span_[i] = hi - lo;
+        }
+        fast_[i] = true;
+    }
+}
+
 std::string SearchEngine::pathFor(int slot) const {
     return workDir_ + (slot ? "/cand1.bin" : "/cand0.bin");
 }
@@ -248,6 +376,7 @@ SearchResult SearchEngine::firstScan(MemoryReader &mem, const ScanSpec &spec, Se
 
     nRegions_ = mem.regions(regions_, kMaxRegions);
     if (nRegions_ == 0) return SearchResult::NoRegions;
+    if (!acquire(false)) return SearchResult::NoMemory;
 
     // 舊結果先留著，新搜尋成功才換掉
     const SearchMode oldMode = mode_;
@@ -279,6 +408,7 @@ SearchResult SearchEngine::firstScan(MemoryReader &mem, const ScanSpec &spec, Se
         for (int i = 0; i < groupExtraCount_; ++i) groupExtra_[i] = spec.extra[i];
         groupWindow_ = std::min<uint32_t>(spec.window, kMaxWindow);
         prepareTargets(spec.cond, spec.value);
+        prepareRanges(spec.cond);
         r = scanCandidatesFirst(mem, spec, p);
     }
     if (r != SearchResult::Ok) {
@@ -286,6 +416,7 @@ SearchResult SearchEngine::firstScan(MemoryReader &mem, const ScanSpec &spec, Se
         std::memcpy(enc_, oldEnc, sizeof(enc_));
         encCount_ = oldEncCount;
     }
+    release();
     return r;
 }
 
@@ -296,6 +427,8 @@ SearchResult SearchEngine::scanCandidatesFirst(MemoryReader &mem, const ScanSpec
     const bool group = mode_ == SearchMode::Group;
     const size_t margin = group ? groupWindow_ : 0;
     const size_t w0 = valueSize(enc_[0].type);
+    // 群組模式前後要多讀，固定用 64KB 區塊；其他模式用大區塊
+    const size_t blockSize = group ? kChunk : chunkCap_;
 
     // 群組模式：其他數值的原始值
     uint64_t extraRaw[2] = {0, 0};
@@ -309,56 +442,78 @@ SearchResult SearchEngine::scanCandidatesFirst(MemoryReader &mem, const ScanSpec
     const int outSlot = started_ && !snapshot_ ? 1 - slot_ : 0;
     FILE *f = std::fopen(pathFor(outSlot).c_str(), "wb");
     if (!f) return SearchResult::IoError;
-    BufWriter out(f, outBuf_, kIoBuf);
+    BufWriter out(f, outBuf_, ioCap_);
     uint64_t found = 0;
     SearchResult res = SearchResult::Ok;
+    const Cond cond = spec.cond;
+
+    // 讀到 0 的位置最多（遊戲記憶體大半是 0）：先算好「0 會不會符合」，不符合就一次跳過
+    bool zeroHit = false;
+    for (size_t k = 0; k < encCount_ && !zeroHit; ++k)
+        if (!never_[k]) zeroHit = fast_[k] ? (0 - lo_[k]) <= span_[k] : match(enc_[k], k, cond, 0, 0);
+
+    // 檢查 base[s, e) 這一段；base 對應的記憶體位址是 start
+    auto scanRange = [&](const uint8_t *base, size_t s, size_t e, uint64_t start, size_t before, size_t after, size_t n) {
+        for (size_t i = s; i + step <= e; i += step) {
+            uint64_t raw = 0;
+            std::memcpy(&raw, base + i, std::min<size_t>(8, e - i));   // 一次讀 8 bytes，各種寬度共用
+            if (raw == 0 && !zeroHit) { if (step < 8 && (i & 7) == 0 && i + 8 <= e) i += 8 - step; continue; }
+            for (size_t k = 0; k < encCount_; ++k) {
+                if (never_[k]) continue;
+                const size_t w = width_[k];
+                if ((i & (w - 1)) || i + w > e) continue;
+                const uint64_t v = raw & mask_[k];
+                if (fast_[k] ? (v - lo_[k]) > span_[k] : !match(enc_[k], k, cond, v, 0)) continue;
+
+                if (group) {
+                    // 其他數值都要在前後 window 內出現（同樣對齊）
+                    bool all = true;
+                    for (int j = 0; j < groupExtraCount_ && all; ++j) {
+                        bool hit = false;
+                        const int64_t lo = -(int64_t)std::min<size_t>(margin, i + before);
+                        const int64_t hi = (int64_t)std::min<size_t>(margin, n - i - w + after);
+                        for (int64_t d = lo - (lo % (int64_t)w0); d <= hi && !hit; d += (int64_t)w0) {
+                            if (d == 0) continue;
+                            const int64_t pos = (int64_t)i + d;
+                            if (pos < -(int64_t)before || pos + (int64_t)w0 > (int64_t)(n + after)) continue;
+                            if (load(base + pos, w0) == extraRaw[j]) hit = true;
+                        }
+                        all = hit;
+                    }
+                    if (!all) continue;
+                }
+                if (++found > maxCandidates_) return false;
+                out.put({(start + i) | ((uint64_t)k << 56), v});
+                break;   // 同一個位址只記第一個對上的存法
+            }
+        }
+        return true;
+    };
 
     for (size_t r = 0; r < nRegions_ && res == SearchResult::Ok; ++r) {
         const Region &rg = regions_[r];
         const uint64_t rgEnd = rg.base + rg.size;
-        for (uint64_t off = 0; off < rg.size; off += kChunk) {
+        for (uint64_t off = 0; off < rg.size; off += blockSize) {
             if (p.cancel) { res = SearchResult::Cancelled; break; }
             const uint64_t start = rg.base + off;
-            const size_t n = (size_t)std::min<uint64_t>(kChunk, rg.size - off);
+            const size_t n = (size_t)std::min<uint64_t>(blockSize, rg.size - off);
             p.done += n;
-            // 群組模式前後多讀一點，邊界附近的數值才不會漏掉
-            const uint64_t readStart = std::max<uint64_t>(rg.base, start >= margin ? start - margin : 0);
-            const uint64_t readEnd = std::min<uint64_t>(rgEnd, start + n + margin);
-            if (!mem.read(readStart, chunk_, (size_t)(readEnd - readStart))) continue;   // 讀不到的頁面直接跳過
-            const uint8_t *base = chunk_ + (start - readStart);
-            const size_t before = (size_t)(start - readStart), after = (size_t)(readEnd - start - n);
-
-            for (size_t i = 0; i + step <= n; i += step) {
-                for (size_t e = 0; e < encCount_; ++e) {
-                    const size_t w = valueSize(enc_[e].type);
-                    if ((i % w) != 0 || i + w > n) continue;
-                    const uint64_t v = load(base + i, w);
-                    if (!match(enc_[e], e, spec.cond, v, 0)) continue;
-
-                    if (group) {
-                        // 其他數值都要在前後 window 內出現（同樣對齊）
-                        bool all = true;
-                        for (int j = 0; j < groupExtraCount_ && all; ++j) {
-                            bool hit = false;
-                            const int64_t lo = -(int64_t)std::min<size_t>(margin, i + before);
-                            const int64_t hi = (int64_t)std::min<size_t>(margin, n - i - w + after);
-                            for (int64_t d = lo - (lo % (int64_t)w0); d <= hi && !hit; d += (int64_t)w0) {
-                                if (d == 0) continue;
-                                const int64_t pos = (int64_t)i + d;
-                                if (pos < -(int64_t)before || pos + (int64_t)w0 > (int64_t)(n + after)) continue;
-                                if (load(base + pos, w0) == extraRaw[j]) hit = true;
-                            }
-                            all = hit;
-                        }
-                        if (!all) continue;
-                    }
-                    if (++found > maxCandidates_) { res = SearchResult::TooMany; break; }
-                    out.put({(start + i) | ((uint64_t)e << 56), v});
-                    break;   // 同一個位址只記第一個對上的存法
-                }
-                if (res != SearchResult::Ok) break;
+            if (group) {
+                // 群組模式前後多讀一點，邊界附近的數值才不會漏掉
+                const uint64_t readStart = std::max<uint64_t>(rg.base, start >= margin ? start - margin : 0);
+                const uint64_t readEnd = std::min<uint64_t>(rgEnd, start + n + margin);
+                if (!mem.read(readStart, chunk_, (size_t)(readEnd - readStart))) continue;   // 讀不到的頁面直接跳過
+                const uint8_t *base = chunk_ + (start - readStart);
+                const size_t before = (size_t)(start - readStart), after = (size_t)(readEnd - start - n);
+                if (!scanRange(base, 0, n, start, before, after, n)) res = SearchResult::TooMany;
+                continue;
             }
-            if (res != SearchResult::Ok) break;
+            const uint64_t ok = readBlock(mem, start, chunk_, n);
+            for (size_t k = 0; k * kChunk < n && res == SearchResult::Ok; ++k) {
+                if (!((ok >> k) & 1)) continue;                     // 讀不到的 64KB 直接跳過
+                const size_t s = k * kChunk, e = std::min(n, s + kChunk);
+                if (!scanRange(chunk_, s, e, start, 0, 0, n)) res = SearchResult::TooMany;
+            }
         }
     }
     out.flush();
@@ -393,10 +548,12 @@ SearchResult SearchEngine::snapshotFirst(MemoryReader &mem, SearchProgress &p) {
     if (!f) return SearchResult::IoError;
     SearchResult res = SearchResult::Ok;
     for (size_t r = 0; r < nRegions_ && res == SearchResult::Ok; ++r) {
-        for (uint64_t off = 0; off < regions_[r].size; off += kChunk) {
+        for (uint64_t off = 0; off < regions_[r].size; off += chunkCap_) {
             if (p.cancel) { res = SearchResult::Cancelled; break; }
-            const size_t n = (size_t)std::min<uint64_t>(kChunk, regions_[r].size - off);
-            if (!mem.read(regions_[r].base + off, chunk_, n)) std::memset(chunk_, 0, n);
+            const size_t n = (size_t)std::min<uint64_t>(chunkCap_, regions_[r].size - off);
+            const uint64_t ok = readBlock(mem, regions_[r].base + off, chunk_, n);
+            for (size_t k = 0; k * kChunk < n; ++k)   // 讀不到的部分填 0
+                if (!((ok >> k) & 1)) std::memset(chunk_ + k * kChunk, 0, std::min(kChunk, n - k * kChunk));
             if (std::fwrite(chunk_, 1, n, f) != n) { res = SearchResult::IoError; break; }
             p.done += n;
         }
@@ -426,8 +583,14 @@ SearchResult SearchEngine::snapshotFirst(MemoryReader &mem, SearchProgress &p) {
 SearchResult SearchEngine::nextScan(MemoryReader &mem, Cond cond, double value, SearchProgress &p) {
     if (!started_) return SearchResult::NotStarted;
     prepareTargets(cond, value);
-    if (snapshot_) return snapshotNext(mem, cond, p);
+    prepareRanges(cond);
+    if (!acquire(snapshot_)) return SearchResult::NoMemory;
+    const SearchResult r = snapshot_ ? snapshotNext(mem, cond, p) : candidatesNext(mem, cond, p);
+    release();
+    return r;
+}
 
+SearchResult SearchEngine::candidatesNext(MemoryReader &mem, Cond cond, SearchProgress &p) {
     const size_t nRegions = mem.regions(regions_, kMaxRegions);
     p.total = count_;
     p.done = 0;
@@ -438,37 +601,45 @@ SearchResult SearchEngine::nextScan(MemoryReader &mem, Cond cond, double value, 
     FILE *outF = std::fopen(pathFor(outSlot).c_str(), "wb");
     if (!outF) { std::fclose(in); return SearchResult::IoError; }
 
-    BufReader rd(in, inBuf_, kIoBuf);
-    BufWriter out(outF, outBuf_, kIoBuf);
+    BufReader rd(in, inBuf_, ioCap_);
+    BufWriter out(outF, outBuf_, ioCap_);
 
-    // 候選依位址排序，所以可以一次讀 64KB 的視窗，同一段內的候選都從這個視窗取值
-    uint64_t winBase = 0, winLen = 0;
-    bool winOk = false;
-    size_t rIdx = 0;
-    uint64_t kept = 0;
+    // 候選依位址排序：把相近的候選收成一組，只讀「第一筆到最後一筆」這一段，一次讀完再逐筆比
+    size_t gN = 0, gRegion = 0, rIdx = 0;
+    uint64_t gStart = 0, gEnd = 0, kept = 0;
+    auto flush = [&]() {
+        if (!gN) return;
+        const uint64_t ok = readBlock(mem, gStart, chunk_, (size_t)(gEnd - gStart));
+        for (size_t i = 0; i < gN; ++i) {
+            const Candidate &c = group_[i];
+            const uint64_t addr = candAddr(c);
+            if (!((ok >> ((addr - gStart) / kChunk)) & 1)) continue;
+            const uint8_t ei = candEnc(c) < encCount_ ? candEnc(c) : 0;
+            const uint64_t v = load(chunk_ + (addr - gStart), width_[ei]);
+            const bool hit = fast_[ei] ? (v - lo_[ei]) <= span_[ei] : (!never_[ei] && match(enc_[ei], ei, cond, v, c.value));
+            if (!hit) continue;
+            out.put({c.addr, v});
+            ++kept;
+        }
+        gN = 0;
+    };
+
     Candidate c;
     SearchResult res = SearchResult::Ok;
-
     while (rd.next(c)) {
         if ((++p.done & 0x3FF) == 0 && p.cancel) { res = SearchResult::Cancelled; break; }
         const uint64_t addr = candAddr(c);
         const uint8_t ei = candEnc(c) < encCount_ ? candEnc(c) : 0;
-        const size_t w = valueSize(enc_[ei].type);
-        if (!(winLen && addr >= winBase && addr + w <= winBase + winLen)) {
-            // 找出這個位址所在的區段，視窗不能跨出區段（跨出去會讀失敗）
-            while (rIdx < nRegions && regions_[rIdx].base + regions_[rIdx].size <= addr) ++rIdx;
-            if (rIdx >= nRegions || addr < regions_[rIdx].base) { winLen = 0; continue; }   // 這段記憶體已經不在了
-            const uint64_t regEnd = regions_[rIdx].base + regions_[rIdx].size;
-            winBase = addr;
-            winLen = std::min<uint64_t>(kChunk, regEnd - addr);
-            winOk = mem.read(winBase, chunk_, (size_t)winLen);
-        }
-        if (!winOk || addr + w > winBase + winLen) continue;
-        const uint64_t v = load(chunk_ + (addr - winBase), w);
-        if (!match(enc_[ei], ei, cond, v, c.value)) continue;
-        out.put({c.addr, v});
-        ++kept;
+        const size_t w = width_[ei];
+        // 找出這個位址所在的區段，一組不能跨出區段（跨出去會讀失敗）
+        while (rIdx < nRegions && regions_[rIdx].base + regions_[rIdx].size <= addr) ++rIdx;
+        if (rIdx >= nRegions || addr < regions_[rIdx].base || addr + w > regions_[rIdx].base + regions_[rIdx].size) continue;   // 這段記憶體已經不在了
+        if (gN && (rIdx != gRegion || addr + w - gStart > chunkCap_ || addr > gEnd + kMergeGap || gN == kGroupCap)) flush();
+        if (!gN) { gStart = addr; gEnd = addr + w; gRegion = rIdx; }
+        else gEnd = std::max<uint64_t>(gEnd, addr + w);
+        group_[gN++] = c;
     }
+    if (res == SearchResult::Ok) flush();
     out.flush();
     std::fclose(in);
     std::fclose(outF);
@@ -504,17 +675,28 @@ SearchResult SearchEngine::snapshotNext(MemoryReader &mem, Cond cond, SearchProg
         if (cand) std::fclose(cand);
         return SearchResult::IoError;
     }
-    BufWriter out(cand, outBuf_, kIoBuf);
+    BufWriter out(cand, outBuf_, ioCap_);
     bool candOk = true;   // 活著的超過上限就不再寫候選檔
     uint64_t alive = 0;
     uint64_t filePos = 0;
     SearchResult res = SearchResult::Ok;
+    // 整段沒變時可以整段判斷的條件
+    const bool sameKeeps = cond == Cond::Unchanged;
+    const bool sameKills = cond == Cond::Changed || cond == Cond::Increased || cond == Cond::Decreased;
+
+    auto emit = [&](uint64_t addr, uint64_t cur) {
+        ++alive;
+        if (candOk) {
+            if (alive > maxCandidates_) candOk = false;
+            else out.put({addr, cur});
+        }
+    };
 
     for (size_t r = 0; r < nRegions_ && res == SearchResult::Ok; ++r) {
         const Region &rg = regions_[r];
-        for (uint64_t off = 0; off < rg.size; off += kChunk) {
+        for (uint64_t off = 0; off < rg.size; off += chunkCap_) {
             if (p.cancel) { res = SearchResult::Cancelled; break; }
-            const size_t n = (size_t)std::min<uint64_t>(kChunk, rg.size - off);
+            const size_t n = (size_t)std::min<uint64_t>(chunkCap_, rg.size - off);
             const size_t slots = n / w, bitBytes = (slots + 7) / 8;
 
             std::fseek(snap, (long)filePos, SEEK_SET);
@@ -523,20 +705,48 @@ SearchResult SearchEngine::snapshotNext(MemoryReader &mem, Cond cond, SearchProg
             else if (std::fread(bitsIn_, 1, bitBytes, bitsIn) != bitBytes) { res = SearchResult::IoError; break; }
             std::memset(bitsOut_, 0, bitBytes);
 
-            const bool ok = mem.read(rg.base + off, chunk_, n);
-            if (ok) {
-                for (size_t s = 0; s < slots; ++s) {
-                    if (!(bitsIn_[s >> 3] & (1 << (s & 7)))) continue;
-                    const uint64_t cur = load(chunk_ + s * w, w), prev = load(snap_ + s * w, w);
-                    if (!match(e, 0, cond, cur, prev)) continue;
-                    bitsOut_[s >> 3] |= (uint8_t)(1 << (s & 7));
-                    ++alive;
-                    if (candOk) {
-                        if (alive > maxCandidates_) candOk = false;
-                        else out.put({rg.base + off + s * w, cur});
-                    }
+            const uint64_t ok = readBlock(mem, rg.base + off, chunk_, n);
+            bool changed = false;
+            for (size_t k = 0; k * kChunk < n; ++k) {
+                const size_t s = k * kChunk, len = std::min(kChunk, n - s);
+                if (!((ok >> k) & 1)) {
+                    std::memcpy(chunk_ + s, snap_ + s, len);   // 讀不到：快照維持原樣，這段全部淘汰
+                    continue;
                 }
-                // 現在的值寫回快照，下次「變大／變小」跟這次比
+                const size_t s0 = s / w, s1 = (s + len) / w;   // 這段的 slot 範圍（64KB 對齊，位元表剛好整數 byte）
+                const bool same = std::memcmp(chunk_ + s, snap_ + s, len) == 0;
+                if (!same) changed = true;
+                if (same && sameKills) continue;
+                if (same && sameKeeps) {
+                    std::memcpy(bitsOut_ + s0 / 8, bitsIn_ + s0 / 8, (s1 - s0 + 7) / 8);
+                    for (size_t b = s0 / 8; b < (s1 + 7) / 8; ++b) {
+                        uint8_t bits = bitsIn_[b];
+                        while (bits) {
+                            const int bit = __builtin_ctz(bits);
+                            bits &= (uint8_t)(bits - 1);
+                            const size_t slot = b * 8 + bit;
+                            if (slot >= s1) continue;
+                            const uint64_t cur = load(chunk_ + slot * w, w);
+                            // 小數：NaN、無限大不可能是遊戲數值（跟逐筆比對的規則一樣）
+                            if (isFloat(e.type) && !std::isfinite(asDouble(e.type, cur))) {
+                                bitsOut_[slot >> 3] &= (uint8_t)~(1 << (slot & 7));
+                                continue;
+                            }
+                            emit(rg.base + off + slot * w, cur);
+                        }
+                    }
+                    continue;
+                }
+                for (size_t sl = s0; sl < s1; ++sl) {
+                    if (!(bitsIn_[sl >> 3] & (1 << (sl & 7)))) continue;
+                    const uint64_t cur = load(chunk_ + sl * w, w), prev = load(snap_ + sl * w, w);
+                    if (!match(e, 0, cond, cur, prev)) continue;
+                    bitsOut_[sl >> 3] |= (uint8_t)(1 << (sl & 7));
+                    emit(rg.base + off + sl * w, cur);
+                }
+            }
+            // 現在的值寫回快照，下次「變大／變小」跟這次比；整塊都沒變就不用寫
+            if (changed) {
                 std::fseek(snap, (long)filePos, SEEK_SET);
                 if (std::fwrite(chunk_, 1, n, snap) != n) { res = SearchResult::IoError; break; }
             }
@@ -601,7 +811,8 @@ int SearchEngine::groupNeighbors(MemoryReader &mem, uint64_t addr, int32_t *outO
     const size_t w = valueSize(enc_[0].type);
     const uint64_t start = addr >= groupWindow_ ? addr - groupWindow_ : 0;
     const size_t len = groupWindow_ * 2 + w;
-    if (!mem.read(start, chunk_, len)) return 0;
+    uint8_t buf[2 * kMaxWindow + 8];
+    if (!mem.read(start, buf, len)) return 0;
     int found = 0;
     for (int j = 0; j < groupExtraCount_; ++j) {
         const uint64_t raw = encodeValue(enc_[0].type, groupExtra_[j]);
@@ -609,7 +820,7 @@ int SearchEngine::groupNeighbors(MemoryReader &mem, uint64_t addr, int32_t *outO
         bool hit = false;
         for (size_t i = 0; i + w <= len; i += w) {
             const int32_t d = (int32_t)((int64_t)(start + i) - (int64_t)addr);
-            if (d == 0 || load(chunk_ + i, w) != raw) continue;
+            if (d == 0 || load(buf + i, w) != raw) continue;
             if (!hit || std::abs(d) < std::abs(best)) { best = d; hit = true; }
         }
         if (hit) outOffsets[found++] = best;

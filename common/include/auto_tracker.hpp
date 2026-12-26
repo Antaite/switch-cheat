@@ -9,6 +9,7 @@
 //   4. 太久沒動 別的候選最近還在變，這個卻已經 30 秒以上沒變（例如只變過一次就不動的）
 //   5. 讀不到   記憶體已經不在了
 //
+// 讀取：相近的候選合併成一次讀取（空隙 < 16KB、一次最多 64KB），跟系統要記憶體的次數少很多。
 // 記憶體：候選 ≤ 16384 筆時全部放記憶體（每筆 24 bytes，最多 384KB，追蹤時才配置），
 //         每 0.5 秒一輪；超過時每輪從 SD 卡串流讀寫，2.5 秒一輪，縮到 16384 筆以下自動切回記憶體。
 // 不依賴 libnx，電腦上可以用假記憶體測試。
@@ -82,7 +83,8 @@ public:
 
 private:
     bool judge(TrackRec &r, uint64_t cur, bool readOk);
-    bool readValue(MemoryReader &mem, const TrackRec &r, uint64_t &out);
+    // recs[i] 要讀的值；recs、n 用來往後看：相近的候選合併成一次讀取
+    bool readValue(MemoryReader &mem, const TrackRec *recs, size_t i, size_t n, uint64_t &out);
     void considerTop(const TrackRec &r, TrackStats &st) const;
     void finishStats(TrackStats &st);
     std::string sdPath(int slot) const { return workDir_ + (slot ? "/track1.bin" : "/track0.bin"); }
@@ -105,10 +107,13 @@ private:
     uint16_t activity_ = 0;           // 上一輪為止，「正常變化」的候選最近一次變化在第幾輪
     uint16_t activityNext_ = 0;
 
-    // 讀取視窗（候選依位址排序，同一個 4KB 內的候選只讀一次）
+    // 讀取視窗：候選依位址排序，空隙小於 16KB 的相鄰候選合併成一次讀取（最多 64KB）
+    static constexpr size_t kWinMax = 64 * 1024, kWinSmall = 4096;
     uint64_t winBase_ = 0, winLen_ = 0;
     bool winOk_ = false;
-    uint8_t win_[4096];
+    uint8_t *win_ = nullptr;          // 追蹤時才配置 64KB，配置不到就用下面的 4KB
+    size_t winCap_ = kWinSmall;
+    uint8_t winSmall_[kWinSmall];
 };
 
 } // namespace cheattw

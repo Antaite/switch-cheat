@@ -14,6 +14,7 @@
 #include <tesla.hpp>
 #include <cstdlib>
 #include <cstring>
+#include <atomic>
 #include <functional>
 #include "cheat_session.hpp"
 #include "search_task.hpp"
@@ -136,12 +137,25 @@ static std::string jobProgress() {
         case JobKind::Port:          what = "移植中"; detail = std::to_string(done) + " / " + std::to_string(total) + " 條"; break;
         default: return "";
     }
-    return what + " " + std::to_string(pct) + "%（" + detail + "）";
+    const std::string eta = t.etaText();
+    return what + " " + std::to_string(pct) + "%（" + detail + "）" + (eta.empty() ? "" : " " + eta) + "・按 B 取消";
+}
+
+// 搜尋類畫面共用：背景工作在跑時，按 B 是取消工作（不是離開）；自動追蹤除外（它本來就在背景跑）
+static bool cancelOnB(u64 down) {
+    if (!(down & HidNpadButton_B)) return false;
+    auto &t = searchTask();
+    if (!t.running() || t.runningJob() == JobKind::Track) return false;
+    t.cancel();
+    return true;
 }
 
 // ═══════════════ 指標：單一路徑的操作 ═══════════════
 class GuiPtrAction : public tsl::Gui {
 public:
+    bool handleInput(u64 down, u64, const HidTouchState &, HidAnalogStickState, HidAnalogStickState) override {
+        return cancelOnB(down);
+    }
     explicit GuiPtrAction(PtrChain c) : chain_(c) {}
 
     tsl::elm::Element *createUI() override {
@@ -233,6 +247,9 @@ private:
 // ═══════════════ 進階搜尋：單一結果的操作 ═══════════════
 class GuiResultAction : public tsl::Gui {
 public:
+    bool handleInput(u64 down, u64, const HidTouchState &, HidAnalogStickState, HidAnalogStickState) override {
+        return cancelOnB(down);
+    }
     GuiResultAction(u64 addr, u64 current, Encoding enc) : addr_(addr), current_(current), enc_(enc) {}
 
     tsl::elm::Element *createUI() override {
@@ -473,22 +490,23 @@ public:
         for (const char *label : {"金錢", "血量", "道具", "經驗值", "其他"}) {
             auto *it = new tsl::elm::ListItem(label);
             const std::string l = label;
-            auto cb = done_;
-            onA(it, [cb, l]() {
-                // 返回後這一頁（連同這個按鈕）就被刪掉了，所以先把要用的東西複製出來
-                auto callback = cb;
-                const std::string label = l;
-                tsl::goBack();
-                callback(label);
-            });
+            onA(it, [this, l]() { picked_ = l; });   // 下一幀在 update() 才返回，避免在按鈕處理中把自己刪掉
             list->addItem(it);
         }
         frame->setContent(list);
         return frame;
     }
+    void update() override {
+        if (picked_.empty()) return;
+        // 返回後這一頁就被刪掉了，所以先把要用的東西複製出來
+        auto callback = done_;
+        const std::string label = picked_;
+        tsl::goBack();
+        callback(label);
+    }
 private:
     std::function<void(const std::string &)> done_;
-    std::string title_, sub_;
+    std::string title_, sub_, picked_;
 };
 
 // ═══════════════ 產生大氣層金手指（自動追蹤、一鍵生成共用） ═══════════════
@@ -870,6 +888,9 @@ void TrackView::draw(tsl::gfx::Renderer *r) {
 
 class GuiSearch : public tsl::Gui {
 public:
+    bool handleInput(u64 down, u64, const HidTouchState &, HidAnalogStickState, HidAnalogStickState) override {
+        return cancelOnB(down);
+    }
     tsl::elm::Element *createUI() override {
         // overlay 關掉再打開：接回上次的搜尋進度
         const RestoreResult rr = searchTask().restore(g_ui);
@@ -1153,6 +1174,9 @@ private:
 // 先用小數 float 找（血條最常見），找不到再改用整數重來。
 class GuiQuickBar : public tsl::Gui {
 public:
+    bool handleInput(u64 down, u64, const HidTouchState &, HidAnalogStickState, HidAnalogStickState) override {
+        return cancelOnB(down);
+    }
     explicit GuiQuickBar(std::string label) : label_(std::move(label)) {}
 
     tsl::elm::Element *createUI() override {
@@ -1160,6 +1184,7 @@ public:
         auto list = new tsl::elm::List();
         list->addItem(new ui::StatusBar([this](std::string &t, ui::Tone &tone) {
             if (st_ == St::Scanning && searchTask().running()) { t = jobProgress(); tone = ui::Tone::Warn; return; }
+            if (st_ == St::Generating && searchTask().running()) { t = maker_.msg() + " " + jobProgress(); tone = ui::Tone::Warn; return; }
             if (st_ == St::Generating || st_ == St::Done) { t = maker_.msg(); tone = maker_.tone(); return; }
             t = msg_;
             tone = tone_;
@@ -1362,6 +1387,9 @@ private:
 // 剩 1 筆（或剩幾筆一直篩不掉、數值都一樣）就算找到，接著輸入要鎖定的數值，用 CheatMaker 產生。
 class GuiQuick : public tsl::Gui {
 public:
+    bool handleInput(u64 down, u64, const HidTouchState &, HidAnalogStickState, HidAnalogStickState) override {
+        return cancelOnB(down);
+    }
     explicit GuiQuick(std::string label) : label_(std::move(label)) {}
 
     tsl::elm::Element *createUI() override {
@@ -1369,6 +1397,7 @@ public:
         auto list = new tsl::elm::List();
         list->addItem(new ui::StatusBar([this](std::string &t, ui::Tone &tone) {
             if (st_ == St::Scanning && searchTask().running()) { t = jobProgress(); tone = ui::Tone::Warn; return; }
+            if (st_ == St::Generating && searchTask().running()) { t = maker_.msg() + " " + jobProgress(); tone = ui::Tone::Warn; return; }
             if (st_ == St::Generating || st_ == St::Done) { t = maker_.msg(); tone = maker_.tone(); return; }
             t = msg_;
             tone = tone_;
@@ -1405,12 +1434,16 @@ public:
     }
 
 private:
-    enum class St : u8 { AskFirst, Scanning, AskNext, Found, Generating, Done };
+    enum class St : u8 { AskFirst, Scanning, AskNext, AskWide, Found, Generating, Done };
 
     void set(const std::string &m, ui::Tone t) { msg_ = m; tone_ = t; }
 
     void onAction() {
         switch (st_) {
+            case St::AskWide:
+                startFirst(value_, SearchScope::All);
+                set("搜全部記憶體中…", ui::Tone::Warn);
+                break;
             case St::AskFirst:
             case St::AskNext:
                 if (searchTask().running()) return;
@@ -1474,9 +1507,9 @@ private:
         const u64 n = searchTask().engine().count();
         if (n == 0) {
             if (first_ && scope_ == SearchScope::Data) {
-                // 遊戲資料區找不到：自動改搜全部記憶體（主程式也包含在內）
-                startFirst(value_, SearchScope::All);
-                set("遊戲資料區找不到，改搜全部記憶體…", ui::Tone::Warn);
+                // 遊戲資料區找不到：問要不要搜全部記憶體（比較久）
+                st_ = St::AskWide;
+                set("遊戲資料區找不到這個數字。要搜全部記憶體嗎？（比較久，遊戲會暫停）按 A 搜，或「重新開始」換數字", ui::Tone::Warn);
                 return;
             }
             st_ = St::AskFirst;
@@ -1517,6 +1550,7 @@ private:
             case St::AskFirst:   a = "輸入畫面上的數字"; break;
             case St::Scanning:   a = "取消"; break;
             case St::AskNext:    a = "輸入新的數字"; break;
+            case St::AskWide:    a = "搜全部記憶體"; break;
             case St::Found:      a = "產生金手指"; break;
             case St::Generating: a = "產生中…"; break;
             case St::Done:       a = "再找一次"; break;
@@ -1559,36 +1593,94 @@ struct LibMatch {
     int group = -1;   // 還沒載入的組合（dbGroups 的索引）
 };
 
-static std::vector<LibMatch> findLibraryMatches(const std::string &label) {
-    std::vector<LibMatch> out;
-    const auto &kw = keywordsFor(label);
-    if (kw.empty() || !session().hasGame()) return out;
-    auto seen = [&](const std::string &n) {
-        for (const auto &m : out) if (m.name == n) return true;
-        return false;
-    };
-    for (const auto &c : session().cheats()) {
-        if (c.isMaster || !(matchKeywords(c.zhName, kw) || matchKeywords(c.name, kw))) continue;
-        const std::string n = c.zhName.empty() ? c.name : c.zhName;
-        if (seen(n)) continue;
-        out.push_back({n, true, c.id, -1});
-        if (out.size() >= 30) return out;
+// 碼庫名稱索引：db/{TID}/{BID}.names.tsv
+//   第一行「#1<TAB>簽名」，簽名＝每個組合的檔名和大小；碼庫更新過（簽名不同）就重建
+//   之後每行「組合編號<TAB>中文名<TAB>原始名」
+// 第一次查會讀所有組合建索引，之後只讀這個小檔。整個查詢在背景執行緒做，畫面不會停住。
+static std::string cleanField(const std::string &s) {
+    std::string r = s;
+    for (char &c : r) if (c == '\t' || c == '\n' || c == '\r') c = ' ';
+    return r;
+}
+
+static std::string groupSignature(const std::vector<DbGroup> &groups, const std::string &dir) {
+    std::string sig;
+    for (const auto &g : groups) {
+        long size = -1;
+        if (FILE *f = std::fopen((dir + g.file).c_str(), "rb")) { std::fseek(f, 0, SEEK_END); size = std::ftell(f); std::fclose(f); }
+        sig += g.file + ":" + std::to_string(size) + ",";
     }
-    const auto groups = session().dbGroups();
-    const std::string dir = std::string(kDbDir) + "/" + session().tid() + "/";
+    return sig;
+}
+
+struct LibIndexLine { int group; std::string zh, raw; };
+
+static std::vector<LibIndexLine> loadLibraryIndex(const std::vector<DbGroup> &groups, const std::string &dir,
+                                                  const std::string &bid, Translator &tr) {
+    std::vector<LibIndexLine> lines;
+    const std::string path = dir + bid + ".names.tsv";
+    const std::string sig = groupSignature(groups, dir);
+    if (FILE *f = std::fopen(path.c_str(), "r")) {
+        char buf[1024];
+        bool ok = std::fgets(buf, sizeof(buf), f) && std::string(buf) == "#1\t" + sig + "\n";
+        while (ok && std::fgets(buf, sizeof(buf), f)) {
+            std::string l = buf;
+            if (!l.empty() && l.back() == '\n') l.pop_back();
+            const size_t t1 = l.find('\t'), t2 = t1 == std::string::npos ? t1 : l.find('\t', t1 + 1);
+            if (t2 == std::string::npos) continue;
+            lines.push_back({std::atoi(l.substr(0, t1).c_str()), l.substr(t1 + 1, t2 - t1 - 1), l.substr(t2 + 1)});
+        }
+        std::fclose(f);
+        if (ok) return lines;
+        lines.clear();
+    }
+    // 沒有索引或碼庫更新過：重建
+    FILE *out = std::fopen(path.c_str(), "w");
+    if (out) std::fprintf(out, "#1\t%s\n", sig.c_str());
     for (size_t g = 0; g < groups.size(); ++g) {
-        if (groups[g].file == session().loadedGroup()) continue;
-        CheatFile f = parseCheatFile(dir + groups[g].file);
-        session().translator().apply(f);
-        for (const auto &c : f.cheats) {
-            if (c.isMaster || !(matchKeywords(c.zhName, kw) || matchKeywords(c.name, kw))) continue;
-            const std::string n = c.zhName.empty() ? c.name : c.zhName;
-            if (seen(n)) continue;
-            out.push_back({n, false, 0, (int)g});
-            if (out.size() >= 30) return out;
+        CheatFile file = parseCheatFile(dir + groups[g].file);
+        tr.apply(file);
+        for (const auto &c : file.cheats) {
+            if (c.isMaster) continue;
+            LibIndexLine l{(int)g, cleanField(c.zhName), cleanField(c.name)};
+            if (out) std::fprintf(out, "%d\t%s\t%s\n", l.group, l.zh.c_str(), l.raw.c_str());
+            lines.push_back(std::move(l));
         }
     }
-    return out;
+    if (out) std::fclose(out);
+    return lines;
+}
+
+// 背景查詢的工作內容（畫面那邊先把目前載入的碼比對好，背景只處理碼庫檔案）
+struct LibQuery {
+    std::string label, tid, bid, loadedGroup;
+    std::vector<DbGroup> groups;
+    std::vector<LibMatch> out;
+    std::atomic<bool> done{false};
+};
+static LibQuery g_libQuery;
+static Thread g_libThread;
+static bool g_libThreadValid = false;
+
+static void libWorker(void *) {
+    auto &q = g_libQuery;
+    const auto &kw = keywordsFor(q.label);
+    const std::string dir = std::string(kDbDir) + "/" + q.tid + "/";
+    const auto lines = loadLibraryIndex(q.groups, dir, q.bid, session().translator());
+    for (const auto &l : lines) {
+        if (q.out.size() >= 30) break;
+        if (l.group < 0 || (size_t)l.group >= q.groups.size() || q.groups[l.group].file == q.loadedGroup) continue;
+        if (!(matchKeywords(l.zh, kw) || matchKeywords(l.raw, kw))) continue;
+        const std::string n = l.zh.empty() ? l.raw : l.zh;
+        bool seen = false;
+        for (const auto &m : q.out) if (m.name == n) { seen = true; break; }
+        if (!seen) q.out.push_back({n, false, 0, l.group});
+    }
+    q.done = true;
+}
+
+static void joinLibThread() {
+    if (g_libThreadValid) { threadWaitForExit(&g_libThread); threadClose(&g_libThread); g_libThreadValid = false; }
 }
 
 class GuiQuickLib : public tsl::Gui {
@@ -1661,11 +1753,72 @@ private:
     u32 gen_ = 0;
 };
 
-static void openQuick() {
-    tsl::changeTo<GuiLabelPick>([](const std::string &label) {
-        auto matches = findLibraryMatches(label);
+// 查碼庫中：背景查完就換成「碼庫已經有了」或直接進引導搜尋
+class GuiQuickWait : public tsl::Gui {
+public:
+    explicit GuiQuickWait(std::string label) : label_(std::move(label)) {}
+
+    tsl::elm::Element *createUI() override {
+        auto frame = new tsl::elm::OverlayFrame("一鍵生成：" + label_, "查碼庫中");
+        auto list = new tsl::elm::List();
+        list->addItem(new ui::StatusBar([this](std::string &t, ui::Tone &tone) {
+            t = "查碼庫裡有沒有跟「" + label_ + "」有關的碼…（第一次會建索引，比較久）";
+            tone = ui::Tone::Warn;
+        }));
+        frame->setContent(list);
+
+        joinLibThread();
+        auto &q = g_libQuery;
+        q.label = label_;
+        q.tid = session().tid();
+        q.bid = session().bid();
+        q.loadedGroup = session().loadedGroup();
+        q.groups = session().dbGroups();
+        q.out.clear();
+        q.done = false;
+        // 目前載入的碼已經在記憶體裡，直接在這裡比對
+        const auto &kw = keywordsFor(label_);
+        if (!kw.empty()) {
+            for (const auto &c : session().cheats()) {
+                if (c.isMaster || !(matchKeywords(c.zhName, kw) || matchKeywords(c.name, kw))) continue;
+                const std::string n = c.zhName.empty() ? c.name : c.zhName;
+                bool seen = false;
+                for (const auto &m : q.out) if (m.name == n) { seen = true; break; }
+                if (!seen && q.out.size() < 30) q.out.push_back({n, true, c.id, -1});
+            }
+        }
+        if (kw.empty() || q.groups.empty()) q.done = true;
+        else if (R_SUCCEEDED(threadCreate(&g_libThread, libWorker, nullptr, nullptr, 0x20000, 0x2C, -2)) &&
+                 R_SUCCEEDED(threadStart(&g_libThread)))
+            g_libThreadValid = true;
+        else
+            q.done = true;   // 開不了背景執行緒：只用目前載入的碼
+        return frame;
+    }
+
+    void update() override {
+        if (!g_libQuery.done) return;
+        joinLibThread();
+        const std::string label = label_;
+        std::vector<LibMatch> matches = std::move(g_libQuery.out);
+        g_libQuery.out.clear();
+        tsl::goBack();   // 在 update() 裡返回是安全的（下一步才畫畫面）
         if (matches.empty()) tsl::changeTo<GuiQuick>(label);
         else tsl::changeTo<GuiQuickLib>(label, std::move(matches));
+    }
+
+    bool handleInput(u64 down, u64, const HidTouchState &, HidAnalogStickState, HidAnalogStickState) override {
+        return true;   // 查詢中不處理按鍵（很快就會結束）
+    }
+
+private:
+    std::string label_;
+};
+
+static void openQuick() {
+    tsl::changeTo<GuiLabelPick>([](const std::string &label) {
+        if (keywordsFor(label).empty()) tsl::changeTo<GuiQuick>(label);   // 「其他」沒有關鍵字，直接自己找
+        else tsl::changeTo<GuiQuickWait>(label);
     }, "要找什麼？", "一鍵生成金手指");
 }
 
@@ -1673,6 +1826,9 @@ static void openQuick() {
 // 流程：下載其他版本的碼 → 在你的版本找新起點（投票）→ 列出結果，選要加入的
 class GuiPort : public tsl::Gui {
 public:
+    bool handleInput(u64 down, u64, const HidTouchState &, HidAnalogStickState, HidAnalogStickState) override {
+        return cancelOnB(down);
+    }
     tsl::elm::Element *createUI() override {
         auto frame = new tsl::elm::OverlayFrame("跨版本移植", "用其他版本的碼");
         list_ = new tsl::elm::List();
@@ -1990,6 +2146,7 @@ public:
         if (searchTask().running()) searchTask().cancel();
         searchTask().join();
         downloader().join();
+        joinLibThread();
         session().setKeepAlive(false);
         session().close();
         fsdevUnmountDevice("sdmc");

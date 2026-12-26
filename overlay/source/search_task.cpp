@@ -10,7 +10,7 @@ namespace cheattw {
 
 namespace {
 
-// 引擎約 230KB，一定要放全域，不能放 stack
+// 引擎本身約 16KB（搜尋用的大緩衝在搜尋時才配置）
 SearchEngine g_engine;
 
 // 診斷資訊：寫進 search.log
@@ -238,6 +238,7 @@ bool SearchTask::launch(JobKind job, std::string *why) {
     progress_.done = 0;
     progress_.total = 0;
     summary_[0] = '\0';
+    startNs_ = armTicksToNs(armGetSystemTick());
     session().setKeepAlive(true);   // 工作中 overlay 被隱藏也不能斷線
     running_ = true;
     // 大緩衝都在全域或 heap，64KB stack 很充裕
@@ -331,6 +332,18 @@ Encoding SearchTask::pointerEncoding() const {
     return {(ValueType)pi.type, pi.scale ? pi.scale : 1};
 }
 
+std::string SearchTask::etaText() const {
+    if (!running_) return "";
+    const u64 total = progress_.total, done = progress_.done;
+    const u64 elapsed = (armTicksToNs(armGetSystemTick()) - startNs_) / 1000000ull;   // 毫秒
+    if (!total || !done || done >= total || elapsed < 2000) return "";
+    const u64 left = (u64)((double)elapsed * (double)(total - done) / (double)done / 1000.0);
+    char buf[48];
+    if (left >= 60) std::snprintf(buf, sizeof(buf), "約剩 %llu 分 %llu 秒", (unsigned long long)(left / 60), (unsigned long long)(left % 60));
+    else std::snprintf(buf, sizeof(buf), "約剩 %llu 秒", (unsigned long long)std::max<u64>(left, 1));
+    return buf;
+}
+
 // ───────────────────────── 執行 ─────────────────────────
 
 void SearchTask::threadMain(void *arg) {
@@ -354,8 +367,8 @@ void SearchTask::threadMain(void *arg) {
     std::snprintf(self->summary_ + len, sizeof(self->summary_) - len, "%s花 %llu 秒", len ? "，" : "", (unsigned long long)sec);
     if (FILE *f = std::fopen((std::string(kAppDir) + "/search.log").c_str(), "a")) {
         const auto &e = session().extents();
-        std::fprintf(f, "工作=%d 結果=%s %s heap=%llx+%llx alias=%llx+%llx main=%llx+%llx\n  診斷：%s\n",
-                     (int)self->job_, searchResultText(self->last_), self->summary_,
+        std::fprintf(f, "工作=%d 結果=%s %s 讀取區塊=%zuKB heap=%llx+%llx alias=%llx+%llx main=%llx+%llx\n  診斷：%s\n",
+                     (int)self->job_, searchResultText(self->last_), self->summary_, g_engine.chunkSize() / 1024,
                      (unsigned long long)e.heapBase, (unsigned long long)e.heapSize,
                      (unsigned long long)e.aliasBase, (unsigned long long)e.aliasSize,
                      (unsigned long long)e.mainBase, (unsigned long long)e.mainSize, g_diag);

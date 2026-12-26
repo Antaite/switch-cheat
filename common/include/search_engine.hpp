@@ -7,8 +7,15 @@
 //   未知數值 血條這類沒有數字的東西：先把記憶體存一份到 SD，再用「變大／變小／沒變」縮小範圍
 //
 // 記憶體預算（固定大小，跟結果多寡無關）：
-//   讀取區塊 64KB（＋群組搜尋前後各 512 bytes）、快照比對 64KB、位元表 2×8KB、
-//   候選檔讀寫 2×32KB、區段表 16KB，合計約 230KB。候選位址、快照都放 SD 卡。
+//   搜尋時才配置：讀取區塊 512KB（配置不到就退 256KB、64KB）、快照比對同大小、位元表、
+//   候選檔讀寫 2×128KB、合併讀取用的候選暫存 64KB；搜完就釋放。平常只佔區段表 16KB。
+//   候選位址、快照都放 SD 卡。
+//
+// 加快的做法：
+//   - 一次讀大區塊（跟系統要記憶體的來回次數少很多）；大區塊讀失敗就退回 64KB 一塊一塊讀
+//   - 比對前先把每種存法換算成「整數範圍」，迴圈裡每個位置只讀一次、只做加減比較
+//   - 接著搜尋：位址相近的候選合併成一次讀取，只讀需要的範圍
+//   - 未知數值：沒變的區塊不寫回快照
 //
 // 不依賴 libnx：透過 MemoryReader 介面讀記憶體，電腦上可以用假記憶體測試。
 #pragma once
@@ -85,13 +92,16 @@ struct SearchProgress {
     std::atomic<bool> cancel{false};
 };
 
-enum class SearchResult : uint8_t { Ok, Cancelled, TooMany, IoError, NoRegions, NotStarted, NoSpace, BadSpec };
+enum class SearchResult : uint8_t { Ok, Cancelled, TooMany, IoError, NoRegions, NotStarted, NoSpace, BadSpec, NoMemory };
 const char *searchResultText(SearchResult r);
 
 class SearchEngine {
 public:
-    static constexpr size_t kChunk = 64 * 1024;
-    static constexpr size_t kIoBuf = 32 * 1024;
+    static constexpr size_t kChunk = 64 * 1024;          // 最小讀取單位（大區塊讀失敗時退回這個大小）
+    static constexpr size_t kBigChunk = 512 * 1024;      // 優先嘗試的讀取區塊
+    static constexpr size_t kIoBuf = 128 * 1024;         // SD 卡讀寫緩衝
+    static constexpr size_t kGroupCap = 4096;            // 接著搜尋時一次合併讀取最多幾筆候選
+    static constexpr uint64_t kMergeGap = 16 * 1024;     // 候選之間空隙小於這個就合併成一次讀取
     static constexpr size_t kMaxRegions = 1024;
     static constexpr size_t kMaxWindow = 512;
     static constexpr size_t kMaxEnc = 8;
@@ -108,6 +118,7 @@ public:
 
     bool started() const { return started_; }
     SearchMode mode() const { return mode_; }
+    size_t chunkSize() const { return chunkCap_; }       // 上次搜尋實際用的讀取區塊（記錄用）
     // 未知數值模式還在「快照」階段（結果太多，還不能列出位址）
     bool inSnapshot() const { return snapshot_; }
     uint64_t count() const { return count_; }
@@ -128,14 +139,24 @@ public:
     bool saveState(const std::string &path) const;
     bool loadState(const std::string &path);
 
+    ~SearchEngine() { release(); }
+
 private:
     bool match(const Encoding &e, size_t ei, Cond c, uint64_t cur, uint64_t prev) const;
+    // 搜尋用緩衝：開始時配置、結束時釋放（needSnap：未知數值另外要快照比對、位元表）
+    bool acquire(bool needSnap);
+    void release();
+    // 讀一個區塊；整塊讀不到就改成 64KB 一塊一塊讀。回傳每個 64KB 是否讀到的位元表（最多 64 塊）
+    uint64_t readBlock(MemoryReader &mem, uint64_t addr, uint8_t *buf, size_t n);
+    // 把每種存法的比較換算成整數範圍：(值 − lo) ≤ span 就符合；換算不了的（例如跨過 0 的小數）用 match()
+    void prepareRanges(Cond c);
     void prepareTargets(Cond c, double value);
     std::string pathFor(int slot) const;
     std::string file(const char *name) const { return workDir_ + "/" + name; }
     SearchResult scanCandidatesFirst(MemoryReader &mem, const ScanSpec &spec, SearchProgress &p);
     SearchResult snapshotFirst(MemoryReader &mem, SearchProgress &p);
     SearchResult snapshotNext(MemoryReader &mem, Cond cond, SearchProgress &p);
+    SearchResult candidatesNext(MemoryReader &mem, Cond cond, SearchProgress &p);
     void clearSnapshotFiles();
 
     std::string workDir_ = ".";
@@ -163,12 +184,16 @@ private:
     uint64_t snapBytes_ = 0;
     size_t nRegions_ = 0;
 
-    uint8_t chunk_[kChunk + 2 * kMaxWindow];
-    uint8_t snap_[kChunk];
-    uint8_t bitsIn_[kChunk / 8];
-    uint8_t bitsOut_[kChunk / 8];
-    uint8_t inBuf_[kIoBuf];
-    uint8_t outBuf_[kIoBuf];
+    // 比對範圍（prepareRanges 算好）
+    uint64_t lo_[kMaxEnc] = {}, span_[kMaxEnc] = {}, mask_[kMaxEnc] = {};
+    uint8_t width_[kMaxEnc] = {};
+    bool fast_[kMaxEnc] = {}, never_[kMaxEnc] = {};
+
+    // 搜尋時才配置的緩衝（一整塊 malloc）
+    uint8_t *block_ = nullptr;
+    size_t chunkCap_ = kChunk, ioCap_ = 32 * 1024;
+    uint8_t *chunk_ = nullptr, *snap_ = nullptr, *bitsIn_ = nullptr, *bitsOut_ = nullptr, *inBuf_ = nullptr, *outBuf_ = nullptr;
+    Candidate *group_ = nullptr;
     Region regions_[kMaxRegions];
 };
 
