@@ -25,7 +25,7 @@ bool loadFont(PlSharedFontType type, stbtt_fontinfo &out) {
     return stbtt_InitFont(&out, (const unsigned char *)f.address, stbtt_GetFontOffsetForIndex((const unsigned char *)f.address, 0));
 }
 
-// 找有這個字的字型：英數用標準字型，中文用繁中字型，再不行用擴充字型
+// 找有這個字的字型：英數用標準字型，中文用繁中字型，再不行用任天堂符號字型
 const stbtt_fontinfo *pick(u32 cp) {
     if (cp < 0x80 && g_hasStd) return &g_std;
     if (g_hasCjk && stbtt_FindGlyphIndex(&g_cjk, cp)) return &g_cjk;
@@ -177,7 +177,7 @@ int main(int, char **) {
     plInitialize(PlServiceType_User);
     g_hasCjk = loadFont(PlSharedFontType_ChineseTraditional, g_cjk);
     g_hasStd = loadFont(PlSharedFontType_Standard, g_std);
-    g_hasExt = loadFont(PlSharedFontType_ExtChineseTraditional, g_ext);
+    g_hasExt = loadFont(PlSharedFontType_NintendoExt, g_ext);
     drawScreen();
 
     Framebuffer fb;
