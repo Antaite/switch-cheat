@@ -72,6 +72,12 @@ CheatTW/
 - 搜尋在背景執行緒跑，畫面可以照常操作，隨時可以取消
 - overlay 隱藏時立刻釋放 dmnt 連線，不跟 Breeze／EdiZon-SE 搶（背景搜尋中例外）
 
+## 相簿圖示
+
+安裝包裡多了 `switch/CheatTW/CheatTW.nro`，在相簿會看到 CheatTW 的圖示（記憶體晶片＋金字）。
+打開只顯示說明：你的 Tesla 組合鍵（讀 `config/tesla/config.ini`）、功能、插件／Tesla 選單／nx-ovlloader 有沒有裝好。
+它不碰金手指，Tesla 插件的用法完全不變。
+
 ## 一鍵生成金手指
 
 首頁「更多」→「一鍵生成金手指」：

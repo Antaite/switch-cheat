@@ -21,7 +21,8 @@ SOURCES  := source ../common/source
 DATA     := data
 INCLUDES := include ../common/include libs/libtesla/include
 
-NO_ICON  := 1
+# 圖示 ⑩ 記憶體晶片（256×256 JPEG）
+ICON     := ../assets/icon.jpg
 
 #---------------------------------------------------------------------------------
 ARCH     := -march=armv8-a+crc+crypto -mtune=cortex-a57 -mtp=soft -fPIE
@@ -55,7 +56,7 @@ export INCLUDE    := $(foreach dir,$(INCLUDES),-I$(CURDIR)/$(dir)) \
                      $(foreach dir,$(LIBDIRS),-I$(dir)/include) -I$(CURDIR)/$(BUILD)
 export LIBPATHS   := $(foreach dir,$(LIBDIRS),-L$(dir)/lib)
 export APP_JSON   := $(TOPDIR)/$(TARGET).json
-export NROFLAGS   += --nacp=$(CURDIR)/$(TARGET).nacp
+export NROFLAGS   += --nacp=$(CURDIR)/$(TARGET).nacp --icon=$(CURDIR)/$(ICON)
 
 .PHONY: $(BUILD) clean all
 

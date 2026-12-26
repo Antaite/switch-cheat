@@ -48,10 +48,15 @@ jobs:
         working-directory: overlay
         run: make -j$(nproc)
 
+      - name: 編譯相簿說明程式
+        working-directory: launcher
+        run: make -j$(nproc)
+
       - name: 打包成 SD 卡結構
         run: |
           mkdir -p sd/switch/.overlays sd/switch/CheatTW
           cp overlay/CheatTW.ovl sd/switch/.overlays/
+          cp launcher/CheatTW.nro sd/switch/CheatTW/
           cp data/translations/zh_TW.tsv sd/switch/CheatTW/
           cd sd && zip -r ../CheatTW-sd.zip .
 
